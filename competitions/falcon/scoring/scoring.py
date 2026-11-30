@@ -1,28 +1,30 @@
 """
-Falcon: the total wealth the tracker would have made as one more player of the recorded 2025 game, with the live wealth
-mechanism (birdgame 0.3.1, `birdgame/wealth/wealth_mechanism.py`, checked on the game's history); and, for information,
-its mean log-likelihood.
+Falcon: the total wealth the tracker would have made as one more player of the 2025 game, the whole game simulated
+with the live wealth mechanism (birdgame 0.3.1, `birdgame/wealth/wealth_mechanism.py`, and the live prizes; checked
+tick by tick on the game's audit); and, for information, its mean log-likelihood.
 
 A density given at a tick is resolved at the first later tick whose time is at least `HORIZON_SECONDS` later, with the
 dove's location there (the game's quarantine); the game time restarts with the game (it goes back by more than
 `RESTART_BACKWARD_SECONDS`), so nothing is resolved across a restart. The likelihood is `densitypdf.density_pdf`
 (>= 0.1.4: mixture weights normalized, as the live game), non-finite values replaced by 0.
 
-Total wealth (`pot.bin`: per tick, the sums over the 2025 players who were paid there, from the game's history):
+Total wealth (`field.npy`: per tick, the blended EWMA of each 2025 player paid there, from the game's audit):
+- every player, the 2025 ones and this one, has its own wealth, from `INITIAL_WEALTH` (the game reset every player at
+  the window's start): what this player takes from a pot comes out of the 2025 players' wealth, as it would have live;
 - a player participates with a density answered within `LATE_THRESHOLD_NANOSECONDS`; a missing, failed or late answer
   sits the tick out (no investment, no payout, no EWMA update), as in the live game (an invalid density participates,
   with a likelihood of 0);
-- the blended EWMA of the log-likelihood (`ALPHA_SHORT`, `ALPHA_LONG`, `SHORT_WEIGHT`) warms up for `WARM_UP_TICKS`
-  after the start and after each game restart, before the player is paid;
-- at each tick where the 2025 players were paid, a participant invests `INVESTMENT_FRACTION` of its wealth, the pot is
-  inflated by `INFLATION_BASIS_POINTS` and shared in proportion to exp(blended EWMA): the player's over the 2025
-  players' (recorded) plus its own;
-- every `PRIZE_FREQUENCY_TICKS`, wealth above `THRESHOLD_WEALTH` is withdrawn as a prize;
-- the score is the gain of total wealth (the wealth left plus the prizes) over `INITIAL_WEALTH`, as the 2025 players'
-  recorded gain over the same window (the game reset every player to `INITIAL_WEALTH` at its start).
+- the blended EWMA of log(likelihood + `LIKELIHOOD_EPSILON`) (`ALPHA_SHORT`, `ALPHA_LONG`, `SHORT_WEIGHT`) warms up for
+  `WARM_UP_TICKS` after the start and after each game restart, before the player is paid;
+- at each tick where the 2025 players were paid, every participant invests `INVESTMENT_FRACTION` of its wealth, the
+  pot is inflated by `INFLATION_BASIS_POINTS` and shared in proportion to exp(blended EWMA);
+- every `PRIZE_FREQUENCY_TICKS`, a wealth above `THRESHOLD_WEALTH` pays a prize (`prize_of`);
+- the score is the gain of total wealth (the wealth left plus the prizes) over `INITIAL_WEALTH`; the 2025 players'
+  scores are the same simulation without this player (it reproduces their recorded gains: Spearman 0.999).
 
-Log-likelihood: the mean of log(likelihood + 1e-8) over the resolved ticks, a missing, failed or invalid density
-counting as a likelihood of 0.
+Log-likelihood: the mean of log(likelihood + 1e-8) over the ticks the player answered (resolved, within the time
+limit; an invalid density counts as a likelihood of 0), as the 2025 players' scores: the mean over the ticks they
+were scored on.
 """
 
 import json
@@ -38,9 +40,10 @@ from crunch.unstructured import ScoredMetric
 from crunch.utils import Tracer
 
 TICKS_FILE_NAME = "ticks.bin"
-POT_FILE_NAME = "pot.bin"
+FIELD_FILE_NAME = "field.npy"
 PREDICTION_FILE_NAME = "prediction.parquet"
 DENSITY_BATCH_SIZE = 100_000  # the runner writes row groups of this size: about 160 MB of JSON for the heaviest ones
+FIELD_CHUNK_TICKS = 50_000  # the field is read this many ticks at a time (about 55 MB as float64 for 138 players)
 
 TICK_DTYPE = numpy.dtype([
     ("time", "<f8"),
@@ -49,12 +52,6 @@ TICK_DTYPE = numpy.dtype([
     ("dove_location", "<f8"),
     ("falcon_id", "<u2"),
 ])
-POT_DTYPE = numpy.dtype([
-    ("wealth", "<f8"),
-    ("weight", "<f8"),
-    ("participants", "<u2"),
-])
-
 STATUS_SUCCESS = 0
 STATUS_NONE = 1
 STATUS_FAILED = 2
@@ -70,10 +67,9 @@ INITIAL_WEALTH = 1000.0
 ALPHA_SHORT = 1 / (20 * 1000 / 60)  # 20 seconds (1,000 ticks are about a minute)
 ALPHA_LONG = 1 / (20 * 1000)  # 20 minutes
 SHORT_WEIGHT = 0.5
-LOG_LIKELIHOOD_FLOOR = 1e-12
 WARM_UP_TICKS = 20 * 1000
 PRIZE_FREQUENCY_TICKS = 1000
-THRESHOLD_WEALTH = 2000.0
+THRESHOLD_WEALTH = 1700.0  # live since December 2025 (2,000 before): the history caps the wealth at 1,700, prizes of 500
 WEALTH_THRESHOLD = 200.0
 
 TOTAL_WEALTH_METRIC_NAME = "total-wealth"
@@ -133,29 +129,32 @@ def score(
 
     scores: Dict[int, ScoredMetric] = {}
 
+    # a late answer sits the tick out, as a timeout in the live game
+    late = (prediction["received_ns"] - prediction["sent_ns"]) > LATE_THRESHOLD_NANOSECONDS
+    participating = likelihoods.copy()
+    participating[late] = numpy.nan
+
     metric = metrics_by_name.get(LOG_LIKELIHOOD_METRIC_NAME)
     if metric is not None:
-        resolved = resolving_index >= 0
-        answered = likelihoods[resolved]
-        value = float(numpy.log(numpy.nan_to_num(answered, nan=0.0) + LIKELIHOOD_EPSILON).mean())
-        print(f"log-likelihood: {value:.6f} over {int(resolved.sum()):,} resolved ticks")
+        answered = participating[~numpy.isnan(participating)]
+        resolved_count = int((resolving_index >= 0).sum())
+        value = float(numpy.log(answered + LIKELIHOOD_EPSILON).mean()) if len(answered) else float(numpy.log(LIKELIHOOD_EPSILON))
+        print(f"log-likelihood: {value:.6f} over the {len(answered):,} answered ticks ({len(answered) / max(resolved_count, 1):.1%} of the {resolved_count:,} resolved)")
         scores[metric.id] = ScoredMetric(value=value)
 
     metric = metrics_by_name.get(TOTAL_WEALTH_METRIC_NAME)
     if metric is not None:
-        pot = _load_pot(data_directory_path)
-        if len(pot) != len(ticks):
-            raise ValueError(f"the pot has {len(pot):,} ticks, the feed {len(ticks):,}")
+        field = _load_field(data_directory_path)
+        if len(field) != len(ticks):
+            raise ValueError(f"the field has {len(field):,} ticks, the feed {len(ticks):,}")
 
-        late = (prediction["received_ns"] - prediction["sent_ns"]) > LATE_THRESHOLD_NANOSECONDS
-        participating = likelihoods.copy()
-        participating[late] = numpy.nan
+        with tracer.log("Simulate the game"):
+            result = replay_wealth(ticks["time"], field, participating)
 
-        with tracer.log("Replay the wealth"):
-            result = replay_wealth(ticks["time"], pot, participating)
-
-        value = result["total_wealth"] - INITIAL_WEALTH
+        value = float(result["total_wealth"] - INITIAL_WEALTH)
+        field_gains = result["field_gains"]
         print(f"total wealth: {result['total_wealth']:,.2f} (wealth {result['wealth']:,.2f}, prizes {result['prizes']:,.0f}), paid on {result['paid_ticks']:,} ticks, sat out {result['sat_out_ticks']:,} ({int(late.sum()):,} late)")
+        print(f"the 2025 players in the same game: best {field_gains.max():,.2f}, median {numpy.median(field_gains):,.2f}, total {field_gains.sum():,.2f}; rank {int((field_gains > value).sum()) + 1} of {len(field_gains) + 1}")
         scores[metric.id] = ScoredMetric(value=value)
 
     if not scores:
@@ -211,19 +210,31 @@ def likelihoods_of(
     return likelihoods
 
 
+def prize_of(wealth: float) -> float:
+    """The prize withdrawn from a wealth above `THRESHOLD_WEALTH` at a prize tick (500 just above 1,700, as live)."""
+
+    return float(numpy.round((wealth - THRESHOLD_WEALTH) + 0.3 * (THRESHOLD_WEALTH - WEALTH_THRESHOLD), -2))
+
+
 def replay_wealth(
     times: numpy.ndarray,
-    pot: numpy.ndarray,
-    likelihoods: numpy.ndarray,
+    field: numpy.ndarray,
+    likelihoods: Optional[numpy.ndarray],
 ) -> dict:
-    """The player's wealth through the recorded game; `likelihoods` is NaN where the player sits out."""
+    """
+    The whole game simulated: every 2025 player (`field`: per tick, each one's blended EWMA where it was paid, NaN
+    elsewhere) and the player (`likelihoods`: NaN where it sits out; None: the 2025 players alone), each with its own
+    wealth, so what the player takes from a pot comes out of the 2025 players' wealth.
+    """
+
+    tick_count, field_count = field.shape
+    inflation = 1 + INFLATION_BASIS_POINTS / 10000.0
+
+    field_wealth = numpy.full(field_count, INITIAL_WEALTH)
+    field_prizes = numpy.zeros(field_count)
 
     times = times.tolist()
-    field_wealth = pot["wealth"].tolist()
-    field_weight = pot["weight"].tolist()
-    field_participants = pot["participants"].tolist()
-    likelihoods = likelihoods.tolist()
-
+    likelihoods = likelihoods.tolist() if likelihoods is not None else None
     wealth = INITIAL_WEALTH
     prizes = 0.0
     short = long = None
@@ -231,46 +242,72 @@ def replay_wealth(
     paid_ticks = sat_out_ticks = 0
     previous_time = None
 
-    for index in range(len(times)):
-        time = times[index]
-        if previous_time is not None and time < previous_time - RESTART_BACKWARD_SECONDS:  # a game restart: the EWMAs warm up again
-            short = long = None
-            warm_up_left = WARM_UP_TICKS
-        previous_time = time
+    for chunk_start in range(0, tick_count, FIELD_CHUNK_TICKS):
+        chunk_end = min(chunk_start + FIELD_CHUNK_TICKS, tick_count)
+        blend = numpy.asarray(field[chunk_start:chunk_end], dtype=numpy.float64)
+        paid = ~numpy.isnan(blend)
+        weights = numpy.exp(numpy.where(paid, blend, -numpy.inf))
+        weight_totals = weights.sum(axis=1)
+        participating = paid.any(axis=1)
 
-        likelihood = likelihoods[index]
-        if likelihood != likelihood:  # NaN: sits out
-            sat_out_ticks += 1
-        else:
-            log_likelihood = math.log(max(likelihood, LOG_LIKELIHOOD_FLOOR))
-            if long is None:
-                short = long = log_likelihood
-            else:
-                short = ALPHA_SHORT * log_likelihood + (1 - ALPHA_SHORT) * short
-                long = ALPHA_LONG * log_likelihood + (1 - ALPHA_LONG) * long
+        for offset in range(chunk_end - chunk_start):
+            index = chunk_start + offset
+            own_weight = 0.0
+            investment = 0.0
 
-            if warm_up_left <= 0 and field_participants[index] > 0:
-                own_weight = math.exp(SHORT_WEIGHT * short + (1 - SHORT_WEIGHT) * long)
-                investment = INVESTMENT_FRACTION * wealth
-                wealth -= investment
-                pot_value = (INVESTMENT_FRACTION * field_wealth[index] + investment) * (1 + INFLATION_BASIS_POINTS / 10000.0)
-                wealth += pot_value * own_weight / (field_weight[index] + own_weight)
-                paid_ticks += 1
+            if likelihoods is not None:
+                time = times[index]
+                if previous_time is not None and time < previous_time - RESTART_BACKWARD_SECONDS:  # a game restart: the EWMAs warm up again
+                    short = long = None
+                    warm_up_left = WARM_UP_TICKS
+                previous_time = time
 
-        if warm_up_left > 0:
-            warm_up_left -= 1
+                likelihood = likelihoods[index]
+                if likelihood != likelihood:  # NaN: sits out
+                    sat_out_ticks += 1
+                else:
+                    log_likelihood = math.log(likelihood + LIKELIHOOD_EPSILON)
+                    if long is None:
+                        short = long = log_likelihood
+                    else:
+                        short = ALPHA_SHORT * log_likelihood + (1 - ALPHA_SHORT) * short
+                        long = ALPHA_LONG * log_likelihood + (1 - ALPHA_LONG) * long
 
-        if (index + 1) % PRIZE_FREQUENCY_TICKS == 0 and wealth > THRESHOLD_WEALTH:
-            prize = round((wealth - THRESHOLD_WEALTH) + 0.3 * (THRESHOLD_WEALTH - WEALTH_THRESHOLD), -2)
-            wealth -= prize
-            prizes += prize
+                    if warm_up_left <= 0 and participating[offset]:
+                        own_weight = math.exp(SHORT_WEIGHT * short + (1 - SHORT_WEIGHT) * long)
+                        investment = INVESTMENT_FRACTION * wealth
 
+                if warm_up_left > 0:
+                    warm_up_left -= 1
+
+            if participating[offset]:
+                paid_here = paid[offset]
+                pot_value = (INVESTMENT_FRACTION * float(field_wealth @ paid_here) + investment) * inflation
+                denominator = weight_totals[offset] + own_weight
+                field_wealth += pot_value * weights[offset] / denominator - INVESTMENT_FRACTION * field_wealth * paid_here
+                if own_weight > 0.0:
+                    wealth += pot_value * own_weight / denominator - investment
+                    paid_ticks += 1
+
+            if (index + 1) % PRIZE_FREQUENCY_TICKS == 0:
+                over = field_wealth > THRESHOLD_WEALTH
+                if over.any():
+                    field_prize = numpy.round((field_wealth[over] - THRESHOLD_WEALTH) + 0.3 * (THRESHOLD_WEALTH - WEALTH_THRESHOLD), -2)
+                    field_wealth[over] -= field_prize
+                    field_prizes[over] += field_prize
+                if wealth > THRESHOLD_WEALTH:
+                    prize = prize_of(wealth)
+                    wealth -= prize
+                    prizes += prize
+
+    field_gains = field_wealth + field_prizes - INITIAL_WEALTH
     return {
         "total_wealth": wealth + prizes,
         "wealth": wealth,
         "prizes": prizes,
         "paid_ticks": paid_ticks,
         "sat_out_ticks": sat_out_ticks,
+        "field_gains": field_gains,
     }
 
 
@@ -350,8 +387,10 @@ def _load_ticks(
         return numpy.fromfile(os.path.join(data_directory_path, TICKS_FILE_NAME), dtype=TICK_DTYPE)
 
 
-def _load_pot(
+def _load_field(
     data_directory_path: str,
 ) -> numpy.ndarray:
-    with tracer.log("Load the pot"):
-        return numpy.fromfile(os.path.join(data_directory_path, POT_FILE_NAME), dtype=POT_DTYPE)
+    """The 2025 players' blended EWMAs per tick (ticks x players, float16, NaN where not paid), memory mapped."""
+
+    with tracer.log("Load the field"):
+        return numpy.load(os.path.join(data_directory_path, FIELD_FILE_NAME), mmap_mode="r")
