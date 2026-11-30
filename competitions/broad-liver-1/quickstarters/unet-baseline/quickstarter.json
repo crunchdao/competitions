@@ -1,0 +1,14 @@
+{
+    "title": "U-Net Baseline",
+    "description": "Trains a small U-Net to predict the lipid and mitochondria channels from the nucleus and actin/membrane channels and the condition.",
+    "authors": [
+        {
+            "name": "The Eric and Wendy Schmidt Center Team at the Broad Institute",
+            "link": "https://www.broadinstitute.org/"
+        }
+    ],
+    "language": "PYTHON",
+    "usage": "SUBMISSION",
+    "notebook": true,
+    "entrypoint": "unet-baseline.ipynb"
+}
