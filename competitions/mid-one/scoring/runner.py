@@ -76,7 +76,7 @@ ERROR_WRONG_YIELD_CALL_COUNT_PREFIX = "yield not called enough time"
 
 SLOW_MESSAGE_THRESHOLD_NANOSECONDS = 1_000_000_000
 CONNECTION_TIMEOUT_SECONDS = 600
-SOCKET_PARENT_PATH_LIMIT = 70
+SOCKET_PARENT_PATH = "/tmp"
 
 
 class StreamMessage:
@@ -175,8 +175,7 @@ def run(
     # outside the prediction directory until the end: the sandbox can write there
     work_directory_path = tempfile.mkdtemp(prefix="mid-one-")
 
-    # next to the predictions, which the sandbox can reach; a Unix socket path is limited to ~108 bytes
-    socket_parent_path = prediction_directory_path if len(os.path.abspath(prediction_directory_path)) < SOCKET_PARENT_PATH_LIMIT else None
+    socket_parent_path = SOCKET_PARENT_PATH if os.path.isdir(SOCKET_PARENT_PATH) else None
     socket_directory_path = tempfile.mkdtemp(prefix="mid-one-socket-", dir=socket_parent_path)
     os.chmod(socket_directory_path, 0o755)
 

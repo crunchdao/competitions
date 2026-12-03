@@ -76,7 +76,7 @@ PROGRESS_EVERY = 100_000
 ERRORS_PRINTED = 5
 
 CONNECTION_TIMEOUT_SECONDS = 600
-SOCKET_PARENT_PATH_LIMIT = 70
+SOCKET_PARENT_PATH = "/tmp"
 
 
 def load_data(
@@ -108,8 +108,7 @@ def run(
     # outside the prediction directory until the end: the sandbox can write there
     work_directory_path = tempfile.mkdtemp(prefix="falcon-")
 
-    # next to the predictions, which the sandbox can reach; a Unix socket path is limited to ~108 bytes
-    socket_parent_path = prediction_directory_path if len(os.path.abspath(prediction_directory_path)) < SOCKET_PARENT_PATH_LIMIT else None
+    socket_parent_path = SOCKET_PARENT_PATH if os.path.isdir(SOCKET_PARENT_PATH) else None
     socket_directory_path = tempfile.mkdtemp(prefix="falcon-socket-", dir=socket_parent_path)
     os.chmod(socket_directory_path, 0o755)
 
