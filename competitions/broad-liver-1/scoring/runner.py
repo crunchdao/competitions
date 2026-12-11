@@ -28,7 +28,7 @@ import os
 import sys
 import tarfile
 import tempfile
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
@@ -81,7 +81,6 @@ EMBEDDING_COLUMNS = tuple(f"{target}_{index}" for target in TARGETS for index in
 
 SUFFIX = ".tif.gz"
 SPOOL_INFIX = ".spool-"
-_VECTOR_SIZE = len(TARGETS) * EMBEDDING_SIZE + len(FEATURE_NAMES)
 
 
 class Cell(NamedTuple):
