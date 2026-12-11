@@ -11,7 +11,8 @@ channels:
                    prediction and 1 when exact
   embedding-score  the mean of dino_centred (cosine of the submitted and real DINOv2 embeddings, after subtracting
                    the mean training embedding) and feature_cosine (cosine of the standardized submitted and real
-                   handcrafted features of the channel)
+                   handcrafted features of the channel; a cell whose real features of the channel are all missing is
+                   left out of feature_cosine, as its cosine would be 0 whatever the prediction)
 The real crops are cut to the cell (0 outside), and so are the real embeddings and features. The formulas are those of
 Broad's `mlc4.scoring` and `mlc4.challenge`, written out here so the scorer only needs numpy and pandas.
 
@@ -280,10 +281,16 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
             )
 
             names = FEATURES[name]
-            table["feature_cosine"] = cosine_per_cell(
+            true_standardized = standardizer(true_features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names)
+            feature_cosine = cosine_per_cell(
                 standardizer(features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names),
-                standardizer(true_features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names),
+                true_standardized,
             )
+            # a cell whose real features of this channel are all missing has an all-zero standardized vector: its
+            # cosine would be 0 whatever the prediction, so it is left out of the feature score (NaN, skipped by the
+            # means); its other scores count as usual
+            feature_cosine[~(true_standardized != 0).any(axis=1)] = numpy.nan
+            table["feature_cosine"] = feature_cosine
             table["embedding_score"] = _weighted(table, EMBEDDING_WEIGHTS)
             parts.append(table)
 
@@ -310,8 +317,12 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
 
 
 def summary(table: pandas.DataFrame) -> pandas.DataFrame:
-    """Mean of each score over the cells, per channel and overall (the mean of the channels)."""
+    """Mean of each score over the cells (a NaN is left out), per channel and overall (the mean of the channels). The
+    two leaderboard scores are the weighted means of their part scores' means, as the platform computes its targets
+    (a cell left out of one part score still counts in the others)."""
     per_channel = table.groupby("channel")[list(SUMMARY_COLUMNS)].mean()
+    per_channel["pixel_score"] = _weighted(per_channel, PIXEL_WEIGHTS)
+    per_channel["embedding_score"] = _weighted(per_channel, EMBEDDING_WEIGHTS)
     return pandas.concat([per_channel.T, per_channel.mean().rename("overall")], axis=1)
 
 
