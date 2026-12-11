@@ -19,8 +19,13 @@ The platform gives each target the weighted mean of its metrics marked `score` (
 aggregate metric named after the target is reported too, not counted.
 
 The truth (organizer side):
-  truth/cells.csv            every cell to infer: cell_id, split (val, test), and row, its row in the arrays below
-                             (-1 for a cell that is not scored)
+  truth/cells.csv            every held-out cell: cell_id, split (val, test), and row, its row in the arrays below
+                             (-1 for a cell that is not scored in this phase)
+
+A prediction covers exactly the cells to infer of the phase (a code submission: the validation cells, or the test
+cells in the out-of-sample phase after the deadline), or exactly every held-out cell (a prediction file, validation and
+test: the submission phase scores its validation cells, the out-of-sample phase its test cells). The check reads the
+cells to infer in infer/cells.csv, and every held-out cell in truth/cells.csv when it is given that file.
   truth/target.npy           uint16 [N, 2, 256, 256], the real BODIPY and MitoTracker of the scored cells, 0 outside
                              the cell
   truth/cell.npy             bool [N, 256, 256], their cell masks
@@ -39,7 +44,7 @@ import struct
 import tarfile
 import zlib
 from collections.abc import Iterator, Mapping, Sequence
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import crunch.utils
 import numpy
@@ -136,6 +141,24 @@ class ParticipantVisibleError(Exception):
     """Errors shown to the participant."""
 
 
+class CellSets(NamedTuple):
+    """The cells a prediction may cover: exactly `required`, the cells to infer of this phase (what a code submission
+    predicts: the validation cells, or the test cells after the deadline), or exactly `allowed`, every held-out cell
+    (what a prediction file covers: validation and test, scored on the validation cells, then on the test cells)."""
+    required: frozenset[str]
+    allowed: frozenset[str]
+
+    def ensure(self, label: str, found: set[str]) -> None:
+        """`found` must already be a subset of `allowed`."""
+        if found == self.required or found == self.allowed:
+            return
+
+        expected = self.required if found <= self.required else self.allowed
+        missing = sorted(expected - found)
+        hint = "" if expected is self.required else " (a prediction file covers every validation and test cell)"
+        raise ParticipantVisibleError(f"{label}: {len(missing)} cells missing, for example {missing[:3]}{hint}")
+
+
 tracer = crunch.utils.Tracer()
 
 
@@ -154,17 +177,27 @@ def check(
 
     with tracer.log("Load the cells to infer"):
         cells = pandas.read_csv(os.path.join(data_directory_path, "infer", "cells.csv"), usecols=["cell_id"])
-        expected_ids = set(cells["cell_id"].astype(str))
+        required = frozenset(cells["cell_id"].astype(str))
+
+        # every held-out cell (validation and test), when the check is given the truth's list of cells
+        held_out_path = os.path.join(data_directory_path, "truth", "cells.csv")
+        allowed = required
+        if os.path.exists(held_out_path):
+            allowed = frozenset(pandas.read_csv(held_out_path, usecols=["cell_id"])["cell_id"].astype(str))
+            if not required <= allowed:
+                raise ValueError("truth/cells.csv does not list every cell to infer")
+
+        cell_sets = CellSets(required, allowed)
 
     with tracer.log("Check the embeddings"):
-        _read_embeddings(os.path.join(prediction_directory_path, PREDICTION_EMBEDDING_FILE_NAME), expected_ids)
+        _read_embeddings(os.path.join(prediction_directory_path, PREDICTION_EMBEDDING_FILE_NAME), cell_sets)
 
     with tracer.log("Check the features"):
-        _read_features(os.path.join(prediction_directory_path, PREDICTION_FEATURES_FILE_NAME), expected_ids)
+        _read_features(os.path.join(prediction_directory_path, PREDICTION_FEATURES_FILE_NAME), cell_sets)
 
     with tracer.log("Check the images"):
         count = 0
-        for _ in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), expected_ids):
+        for _ in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), cell_sets):
             count += 1
 
         print(f"{count} images are valid")
@@ -203,10 +236,10 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
     with tracer.log("Load the truth"):
         cells = pandas.read_csv(os.path.join(truth_directory_path, "cells.csv"), usecols=["cell_id", "row"])
         cells["cell_id"] = cells["cell_id"].astype(str)
-        expected_ids = set(cells["cell_id"])
         truth_row: dict[str, int] = {
             cell_id: int(row) for cell_id, row in zip(cells["cell_id"], cells["row"]) if row >= 0
         }
+        cell_sets = CellSets(frozenset(truth_row), frozenset(cells["cell_id"]))
 
         true_images: UInt16Array = numpy.load(os.path.join(truth_directory_path, "target.npy"), mmap_mode="r")
         true_cells: BoolArray = numpy.load(os.path.join(truth_directory_path, "cell.npy"), mmap_mode="r")
@@ -220,8 +253,8 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
         true_features = pandas.read_parquet(os.path.join(truth_directory_path, "features.parquet")).set_index("cell_id")
 
     with tracer.log("Load the submitted tables"):
-        embedding = _read_embeddings(os.path.join(prediction_directory_path, PREDICTION_EMBEDDING_FILE_NAME), expected_ids)
-        features = _read_features(os.path.join(prediction_directory_path, PREDICTION_FEATURES_FILE_NAME), expected_ids)
+        embedding = _read_embeddings(os.path.join(prediction_directory_path, PREDICTION_EMBEDDING_FILE_NAME), cell_sets)
+        features = _read_features(os.path.join(prediction_directory_path, PREDICTION_FEATURES_FILE_NAME), cell_sets)
 
     standardizer = _Standardizer(reference["standardizer"])
     parts: list[pandas.DataFrame] = []
@@ -257,7 +290,7 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
     with tracer.log("Score the images, while reading them"):
         chunk_ids: list[str] = []
         chunk_images: list[UInt16Array] = []
-        for cell_id, image in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), expected_ids):
+        for cell_id, image in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), cell_sets):
             if cell_id not in truth_row:
                 continue  # checked, not scored
 
@@ -361,26 +394,27 @@ def _weighted(scores: pandas.DataFrame, weights: Mapping[str, float]) -> "pandas
     return sum((weight * scores[key] for key, weight in weights.items()), pandas.Series(0.0, index=scores.index)) / total
 
 
-def _read_embeddings(path: str, expected_ids: set[str]) -> pandas.DataFrame:
+def _read_embeddings(path: str, cell_sets: CellSets) -> pandas.DataFrame:
     """The submitted embeddings, indexed by cell_id, after checking every cell and column."""
-    table = _read_table(path, "embedding", expected_ids, EMBEDDING_COLUMNS)
+    table = _read_table(path, "embedding", cell_sets, EMBEDDING_COLUMNS)
     if not numpy.isfinite(table.to_numpy(numpy.float64)).all():
         raise ParticipantVisibleError("embedding: NaN or infinite values")
 
     return table
 
 
-def _read_features(path: str, expected_ids: set[str]) -> pandas.DataFrame:
+def _read_features(path: str, cell_sets: CellSets) -> pandas.DataFrame:
     """The submitted features, indexed by cell_id; NaN is allowed (scored as the median cell), infinities are not."""
-    table = _read_table(path, "features", expected_ids, FEATURE_NAMES)
+    table = _read_table(path, "features", cell_sets, FEATURE_NAMES)
     if numpy.isinf(table.to_numpy(numpy.float64)).any():
         raise ParticipantVisibleError("features: infinite values")
 
     return table
 
 
-def _read_table(path: str, label: str, expected_ids: set[str], columns: Sequence[str]) -> pandas.DataFrame:
-    """A submitted table with `cell_id` and exactly `columns`, one numeric row per expected cell, indexed by cell_id."""
+def _read_table(path: str, label: str, cell_sets: CellSets, columns: Sequence[str]) -> pandas.DataFrame:
+    """A submitted table with `cell_id` and exactly `columns`, one numeric row per cell of one of the `cell_sets`,
+    indexed by cell_id."""
     try:
         table = pandas.read_parquet(path)
     except Exception as error:
@@ -397,9 +431,10 @@ def _read_table(path: str, label: str, expected_ids: set[str], columns: Sequence
     if duplicated.any():
         raise ParticipantVisibleError(f"{label}: duplicated cell_id, for example {cell_ids[duplicated].iloc[:3].tolist()}")
 
-    difference = delta_message(expected_ids, set(cell_ids))
-    if difference:
-        raise ParticipantVisibleError(f"{label}: cell_id do not match the cells to infer: {difference}")
+    unknown = sorted(set(cell_ids) - cell_sets.allowed)
+    if unknown:
+        raise ParticipantVisibleError(f"{label}: {len(unknown)} cell_id are not cells to infer, for example {unknown[:3]}")
+    cell_sets.ensure(label, set(cell_ids))
 
     for column in columns:
         if not pandas.api.types.is_numeric_dtype(table[column]) or pandas.api.types.is_bool_dtype(table[column]):
@@ -410,10 +445,10 @@ def _read_table(path: str, label: str, expected_ids: set[str], columns: Sequence
     return table
 
 
-def read_images(path: str, expected_ids: set[str]) -> Iterator[tuple[str, UInt16Array]]:
+def read_images(path: str, cell_sets: CellSets) -> Iterator[tuple[str, UInt16Array]]:
     """Reads `prediction_images.tar` without trusting it: every size is checked before decompressing or decoding.
 
-    Yields (cell_id, [2, 256, 256] counts), then fails if a cell to infer was missing."""
+    Yields (cell_id, [2, 256, 256] counts), then fails if the cells are not exactly one of the `cell_sets`."""
     seen: set[str] = set()
 
     try:
@@ -426,7 +461,7 @@ def read_images(path: str, expected_ids: set[str]) -> Iterator[tuple[str, UInt16
             name = member.name
             if not member.isreg():
                 raise ParticipantVisibleError(f"{name!r}: not a regular file")
-            if "/" in name or not name.endswith(SUFFIX) or name[:-len(SUFFIX)] not in expected_ids:
+            if "/" in name or not name.endswith(SUFFIX) or name[:-len(SUFFIX)] not in cell_sets.allowed:
                 raise ParticipantVisibleError(f"{name!r}: not named after a cell to infer")
 
             cell_id = name[:-len(SUFFIX)]
@@ -459,9 +494,7 @@ def read_images(path: str, expected_ids: set[str]) -> Iterator[tuple[str, UInt16
 
             yield cell_id, image
 
-    missing = expected_ids - seen
-    if missing:
-        raise ParticipantVisibleError(f"{len(missing)} images missing, for example {sorted(missing)[:3]}")
+    cell_sets.ensure("images", seen)
 
 
 def _decode_tiff(raw: bytes) -> UInt16Array:
