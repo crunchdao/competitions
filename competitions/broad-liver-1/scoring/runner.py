@@ -1,17 +1,29 @@
 """Runner of broad-liver-1 (Part 1: predict the lipid and mitochondria channels of every cell).
 
 - `load_data()` is what `crunch_tools.load_data()` returns: the training cells and the cells to infer.
-- `run()` trains (if asked), then infers into `prediction_images.tar`, then checks the archive.
+- `run()` trains (if asked), then infers, then checks the prediction directory.
 - `execute()` gives the user's `train()` and `infer()` their arguments.
 
-Local test: the notebook sets `LOCAL_TEST_PERCENT` (a share from 0 to 1). That share of the training
-cells of each well is kept aside: `train()` does not see it, and `infer()` predicts it, so the
-notebook can score the predictions against the real channels. Missing or invalid means 0: `infer()`
-then predicts the cells to infer, as in the cloud.
+The images are whole wells, several per file (`wells/wells-00.tif`, ...): a BigTIFF with three pages per well
+(image, labels, visible), cut in tiles compressed one by one. A cell's crop is cut on the fly, so only the tiles under
+it are read. `cells.csv` says which file holds each cell, so more files can be added without changing anything here.
+
+`infer()` writes, for every cell to infer, one call to `prediction_writer.write(cell_id, image, embedding, features)`.
+The writer produces the three files of a prediction:
+  prediction_images.tar          one `<cell_id>.tif.gz` per cell: uint16 [2, 256, 256], 0 outside the cell
+  prediction_embedding.parquet   cell_id, BODIPY_0 .. BODIPY_383, MitoTracker_0 .. MitoTracker_383 (float32)
+  prediction_features.parquet    cell_id, then the 23 handcrafted features (float64, NaN allowed)
+
+Local test: the notebook sets `LOCAL_TEST_PERCENT` (a share from 0 to 1). In each well, the cells of the top band
+holding that share of its training cells are kept aside: `train()` does not see them (their pixels are hidden in the
+other crops too), and `infer()` predicts them, so the notebook can score the predictions against the real channels.
+Missing or invalid means 0: `infer()` then predicts the cells to infer, as in the cloud.
 """
 
 import gzip
 import io
+import json
+import mmap
 import os
 import sys
 import tarfile
@@ -34,24 +46,50 @@ else:
     _DatasetBase = Generic  # torch is not needed at run time: a DataLoader only calls __len__ and __getitem__
 
 
-PREDICTION_FILE_NAME = "prediction_images.tar"
+PREDICTION_IMAGES_FILE_NAME = "prediction_images.tar"
+PREDICTION_EMBEDDING_FILE_NAME = "prediction_embedding.parquet"
+PREDICTION_FEATURES_FILE_NAME = "prediction_features.parquet"
+PREDICTION_FILE_NAMES = (PREDICTION_IMAGES_FILE_NAME, PREDICTION_EMBEDDING_FILE_NAME, PREDICTION_FEATURES_FILE_NAME)
+
 TRAIN_DIRECTORY_NAME = "train"
 INFER_DIRECTORY_NAME = "infer"
+WELLS_DIRECTORY_NAME = "wells"
 DINO_DIRECTORY_NAME = "dinov2-small"
 LOCAL_TEST_PERCENT_NAME = "LOCAL_TEST_PERCENT"
 
-CONDITION_CODES = {"baseline": 0, "FFA": 1}
-CROP_SHAPE = (2, 128, 128)
+CONDITIONS = (
+    "normoxia baseline", "normoxia OA50+PA25", "normoxia OA100+PA50",
+    "hypoxia baseline", "hypoxia OA50+PA25", "hypoxia OA100+PA50",
+)
+INPUTS = ("Hoechst", "Phalloidin_WGA", "Brightfield")
+TARGETS = ("BODIPY", "MitoTracker")
+CROP_SIZE = 256
+CROP_SHAPE = (len(TARGETS), CROP_SIZE, CROP_SIZE)
+EMBEDDING_SIZE = 384
+FEATURE_NAMES = (
+    # lipids, measured on BODIPY
+    "Unmix_BODIPY_Cyto_Mean", "Unmix_LD_AreaFractionCyto", "Thr_BODIPY_BrightAreaFrac_Cyto", "Thr_LD_MeanArea_um2",
+    "LD_Area_um2_p90", "Unmix_LD_LargeAreaFraction", "LD_CountPer100um2Cyto", "Thr_LD_Count", "NucLipid_AreaFrac",
+    # mitochondria, measured on MitoTracker
+    "Cytoplasm_MitoTracker_Intensity_MeanIntensity", "Mito_CV_cyto", "Cytoplasm_MitoTracker_Granularity_1",
+    "Cytoplasm_MitoTracker_Granularity_2", "Cytoplasm_MitoTracker_Granularity_3", "Cytoplasm_MitoTracker_Granularity_4",
+    "Cell_MitoTracker_Intensity_MassDisplacement", "v2_Mito_AreaFractionCyto", "v2_Mito_FragmentCountPer100um2Cyto",
+    "v2_Mito_FragmentArea_um2_mean", "v2_Mito_LargestFragmentShare", "v2_Mito_SkeletonLengthPerFragment_um",
+    "v2_Mito_BranchPerFragment", "v2_Mito_Elongation_mean",
+)
+EMBEDDING_COLUMNS = tuple(f"{target}_{index}" for target in TARGETS for index in range(EMBEDDING_SIZE))
+
 SUFFIX = ".tif.gz"
 SPOOL_INFIX = ".spool-"
+_VECTOR_SIZE = len(TARGETS) * EMBEDDING_SIZE + len(FEATURE_NAMES)
 
 
 class Cell(NamedTuple):
     cell_id: str
-    condition: int  # 0 = baseline, 1 = FFA
-    inputs: npt.NDArray[numpy.float32]  # [2, 128, 128] Hoechst, Phalloidin/WGA, counts / 65535
-    cell_mask: npt.NDArray[numpy.bool_]  # [128, 128]
-    nucleus_mask: npt.NDArray[numpy.bool_]  # [128, 128]
+    condition: int  # 0 to 5, see CONDITIONS
+    inputs: npt.NDArray[numpy.float32]  # [3, 256, 256] Hoechst, Phalloidin/WGA, brightfield, counts / 65535
+    cell_mask: npt.NDArray[numpy.bool_]  # [256, 256]
+    nucleus_mask: npt.NDArray[numpy.bool_]  # [256, 256]
 
 
 class TrainingCell(NamedTuple):
@@ -60,18 +98,55 @@ class TrainingCell(NamedTuple):
     inputs: npt.NDArray[numpy.float32]
     cell_mask: npt.NDArray[numpy.bool_]
     nucleus_mask: npt.NDArray[numpy.bool_]
-    target: npt.NDArray[numpy.float32]  # [2, 128, 128] BODIPY/SYTO14, MitoTracker, counts / 65535, 0 where not released
-    visible: npt.NDArray[numpy.bool_]  # [128, 128] pixels where `target` is released
+    target: npt.NDArray[numpy.float32]  # [2, 256, 256] BODIPY, MitoTracker, counts / 65535, 0 where not released
+    visible: npt.NDArray[numpy.bool_]  # [256, 256] pixels where `target` is released
 
 
 CellType = TypeVar("CellType", Cell, TrainingCell)
 
 
+class _WellsFile:
+    """The pages of one wells file, read through a memory map (works on Windows, and threads can share it)."""
+
+    def __init__(self, path: Path) -> None:
+        self.tiff = tifffile.TiffFile(path)
+        self.pages = {}
+        for page in self.tiff.pages:
+            key = json.loads(page.description)
+            self.pages[key["plate"], key["well"], key["kind"]] = page
+
+        with open(path, "rb") as file:
+            self.bytes = mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ)
+
+    def window(self, plate: str, well: str, kind: str, top: int, left: int) -> npt.NDArray[Any]:
+        """[256, 256, samples], 0 past the edge of the well; only the tiles under the window are decoded."""
+        page = self.pages[plate, well, kind]
+        height, width = page.shape[:2]
+        tile_height, tile_width = page.tilelength, page.tilewidth
+        columns = -(-width // tile_width)
+        samples = page.samplesperpixel
+
+        output = numpy.zeros((CROP_SIZE, CROP_SIZE, samples), page.dtype)
+        for row in range(max(top, 0) // tile_height, (min(top + CROP_SIZE, height) - 1) // tile_height + 1):
+            for column in range(max(left, 0) // tile_width, (min(left + CROP_SIZE, width) - 1) // tile_width + 1):
+                index = row * columns + column
+                offset, size = page.dataoffsets[index], page.databytecounts[index]
+                if size == 0:
+                    continue
+
+                tile = page.decode(self.bytes[offset:offset + size], index)[0].reshape(tile_height, tile_width, samples)
+                y0, y1 = max(top, row * tile_height), min(top + CROP_SIZE, (row + 1) * tile_height, height)
+                x0, x1 = max(left, column * tile_width), min(left + CROP_SIZE, (column + 1) * tile_width, width)
+                output[y0 - top:y1 - top, x0 - left:x1 - left] = tile[y0 - row * tile_height:y1 - row * tile_height, x0 - column * tile_width:x1 - column * tile_width]
+
+        return output
+
+
 class CellDataset(_DatasetBase[CellType]):
     """The cells of one directory (`train/` or `infer/`), optionally a subset of its rows.
 
-    The arrays are memory-mapped: a cell is read from disk only when it is asked for. Sending the
-    dataset to another process (a DataLoader worker) sends only the directory and the rows.
+    Crops are cut from the wells files when a cell is asked for. Sending the dataset to another process (a DataLoader
+    worker) sends only the table and the paths: each process opens the files itself.
     """
 
     def __init__(
@@ -80,11 +155,15 @@ class CellDataset(_DatasetBase[CellType]):
         cell_type: "type[CellType]",
         rows: "npt.NDArray[numpy.intp] | None" = None,
         metadata: "pandas.DataFrame | None" = None,
+        hidden_rows: "Mapping[tuple[str, str], int] | None" = None,
     ) -> None:
-        """`rows`: a subset of the rows of `cells.csv`; `metadata`: those rows, when already read (then `rows` is required)."""
+        """`rows`: a subset of the rows of `cells.csv`; `metadata`: those rows, when already read (then `rows` is
+        required); `hidden_rows`: (plate, well) -> the image rows above which the targets are hidden (local test)."""
         self.directory = Path(directory)
+        self.wells_directory = self.directory.parent / WELLS_DIRECTORY_NAME
         self.cell_type: "type[CellType]" = cell_type
         self.complete = rows is None  # every cell of the directory, in file order
+        self.hidden_rows = dict(hidden_rows or {})
 
         if metadata is not None:
             if rows is None or len(rows) != len(metadata):
@@ -100,9 +179,12 @@ class CellDataset(_DatasetBase[CellType]):
 
         self._cell_ids: list[str] = [str(cell_id) for cell_id in self.metadata["cell_id"]]
         self._positions: dict[str, int] = {cell_id: position for position, cell_id in enumerate(self._cell_ids)}
-        self._conditions: list[int] = [CONDITION_CODES[str(condition)] for condition in self.metadata["condition"]]
-        self._arrays: "dict[str, npt.NDArray[Any]] | None" = None
+        self._conditions: list[int] = [int(condition) for condition in self.metadata["condition"]]
+        self._tops = [int(round(y)) - CROP_SIZE // 2 for y in self.metadata["y"]]
+        self._lefts = [int(round(x)) - CROP_SIZE // 2 for x in self.metadata["x"]]
+        self._files: "dict[str, _WellsFile]" = {}
         self._embeddings: "_Embeddings | None" = None
+        self._features: "pandas.DataFrame | None" = None
 
     @property
     def training(self) -> bool:
@@ -114,17 +196,10 @@ class CellDataset(_DatasetBase[CellType]):
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-        state["_arrays"] = None
+        state["_files"] = {}
         state["_embeddings"] = None
+        state["_features"] = None
         return state
-
-    @property
-    def arrays(self) -> "dict[str, npt.NDArray[Any]]":
-        if self._arrays is None:
-            names = ["inputs", "cell", "nucleus"] + (["target", "visible"] if self.training else [])
-            self._arrays = {name: numpy.load(self.directory / f"{name}.npy", mmap_mode="r") for name in names}
-
-        return self._arrays
 
     @property
     def embeddings(self) -> "_Embeddings":
@@ -138,6 +213,41 @@ class CellDataset(_DatasetBase[CellType]):
 
         return self._embeddings
 
+    @property
+    def features(self) -> pandas.DataFrame:
+        """Training cells only: the 23 handcrafted features of each cell, measured on its real channels, one row per
+        cell in dataset order, indexed by `cell_id`."""
+        if not self.training:
+            raise AttributeError("the features are only given for the training cells")
+
+        if self._features is None:
+            table = pandas.read_parquet(self.directory / "features.parquet").set_index("cell_id")
+            self._features = table.loc[self._cell_ids, list(FEATURE_NAMES)]
+
+        return self._features
+
+    def _file(self, name: str) -> _WellsFile:
+        if name not in self._files:
+            self._files[name] = _WellsFile(self.wells_directory / name)
+
+        return self._files[name]
+
+    def _position(self, key: "int | str") -> int:
+        if isinstance(key, str):
+            if key not in self._positions:
+                raise KeyError(f"no cell {key!r} in this dataset")
+
+            return self._positions[key]
+
+        return range(len(self))[key]  # also checks the bounds and handles negative positions
+
+    def cell_mask(self, key: "int | str") -> npt.NDArray[numpy.bool_]:
+        """The cell mask alone, [256, 256] (reads only the labels)."""
+        position = self._position(key)
+        row = self.metadata.iloc[position]
+        labels = self._file(row["file"]).window(row["plate"], row["well"], "labels", self._tops[position], self._lefts[position])
+        return labels[..., 0] == row["label"]
+
     def __len__(self) -> int:
         return len(self.rows)
 
@@ -146,26 +256,32 @@ class CellDataset(_DatasetBase[CellType]):
             yield self[position]
 
     def __getitem__(self, key: "int | str") -> CellType:
-        if isinstance(key, str):
-            if key not in self._positions:
-                raise KeyError(f"no cell {key!r} in this dataset")
+        position = self._position(key)
+        row = self.metadata.iloc[position]
+        top, left = self._tops[position], self._lefts[position]
+        file = self._file(row["file"])
 
-            position = self._positions[key]
-        else:
-            position = range(len(self))[key]  # also checks the bounds and handles negative positions
+        image = file.window(row["plate"], row["well"], "image", top, left)
+        labels = file.window(row["plate"], row["well"], "labels", top, left)
+        cell_mask = labels[..., 0] == row["label"]
 
-        row, arrays = int(self.rows[position]), self.arrays
         fields: dict[str, Any] = {
             "cell_id": self._cell_ids[position],
             "condition": self._conditions[position],
-            "inputs": arrays["inputs"][row].astype(numpy.float32) / 65535,
-            "cell_mask": numpy.array(arrays["cell"][row], dtype=numpy.bool_),
-            "nucleus_mask": numpy.array(arrays["nucleus"][row], dtype=numpy.bool_),
+            "inputs": numpy.ascontiguousarray(image[..., :len(INPUTS)].transpose(2, 0, 1)).astype(numpy.float32) / 65535,
+            "cell_mask": cell_mask,
+            "nucleus_mask": cell_mask & (labels[..., 1] > 0),
         }
 
         if self.training:
-            fields["target"] = arrays["target"][row].astype(numpy.float32) / 65535
-            fields["visible"] = numpy.array(arrays["visible"][row], dtype=numpy.bool_)
+            visible = file.window(row["plate"], row["well"], "visible", top, left)[..., 0] > 0
+            hidden = self.hidden_rows.get((row["plate"], row["well"]))
+            if hidden is not None:
+                visible[:max(0, min(CROP_SIZE, hidden - top))] = False
+
+            target = numpy.ascontiguousarray(image[..., len(INPUTS):].transpose(2, 0, 1)).astype(numpy.float32) / 65535
+            fields["target"] = target * visible
+            fields["visible"] = visible
 
         return self.cell_type(**fields)
 
@@ -199,29 +315,40 @@ class _Embeddings(Mapping[str, "npt.NDArray[numpy.float32]"]):
 
 
 class PredictionWriter:
-    """Writes `prediction_images.tar`, one crop at a time, from any process.
+    """Writes the three prediction files, one cell at a time, from any process.
 
-    `write()` stores each crop as an uncompressed TIFF in a spool directory next to the archive, with a
-    unique random name (`prediction_images.tar.spool-1a2b3c4d`), so a spool left by an interrupted run is never
-    reused. The file is created exclusively ("xb"): writing a cell twice fails, even from two processes.
-    `close()` (runner side) checks that every cell is there, then packs the files in sorted order,
-    gzip-compressed by a few threads, deleting each file once it is in the archive.
+    `write()` checks its arguments, sets the image to 0 outside the cell, and stores the cell in a spool directory next
+    to the files, with a unique random name (`prediction_images.tar.spool-1a2b3c4d`), so a spool left by an interrupted
+    run is never reused. Its files are created exclusively ("xb"): writing a cell twice fails, even from two processes.
+    `close()` (runner side) checks that every cell is there, then packs the images in sorted order, gzip-compressed by a
+    few threads, and writes the two tables.
     """
 
-    def __init__(self, path: "str | Path", cell_ids: Iterable[str], threads: int = 4) -> None:
-        self.path = Path(path)
-        self.expected: frozenset[str] = frozenset(cell_ids)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.spool = Path(tempfile.mkdtemp(prefix=self.path.name + SPOOL_INFIX, dir=self.path.parent))
+    def __init__(self, directory: "str | Path", dataset: "CellDataset[Any]", threads: int = 4) -> None:
+        self.directory = Path(directory)
+        self.dataset = dataset
+        self.expected: frozenset[str] = frozenset(dataset.cell_ids)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.spool = Path(tempfile.mkdtemp(prefix=PREDICTION_IMAGES_FILE_NAME + SPOOL_INFIX, dir=self.directory))
         self.threads = threads
         self._pid = os.getpid()
 
-    def write(self, cell_id: str, crop: Any) -> None:
-        """`crop`: [2, 128, 128], floats in counts / 65535 (like `target`) or uint16 counts; a torch tensor is accepted too."""
+    def write(self, cell_id: str, image: Any, embedding: Any, features: Any) -> None:
+        """Writes one cell to infer.
+
+        - `image`: [2, 256, 256] BODIPY and MitoTracker, floats in counts / 65535 (like `target`) or uint16 counts; a
+          torch tensor is accepted too. Pixels outside the cell are set to 0: only the cell is scored.
+        - `embedding`: the DINOv2 embeddings of the predicted BODIPY and MitoTracker, [2, 384] (or a mapping
+          {"BODIPY": [384], "MitoTracker": [384]}).
+        - `features`: the 23 handcrafted features, [23] in `FEATURE_NAMES` order (or a mapping name -> value). NaN
+          is allowed (a feature that cannot be measured), infinities are not.
+        """
         if cell_id not in self.expected:
             raise KeyError(f"cell {cell_id!r} is not one of the cells to infer")
 
-        counts = _as_counts(crop)  # before opening the file: an invalid crop must not leave an empty file behind
+        # everything is checked before the first file is created: an invalid call must not leave a file behind
+        counts = _as_counts(image) * self.dataset.cell_mask(cell_id)
+        vector = numpy.concatenate([_as_embedding(embedding).ravel(), _as_features(features)])
 
         try:
             with open(self.spool / f"{cell_id}.tif", "xb") as file:
@@ -229,19 +356,33 @@ class PredictionWriter:
         except FileExistsError:
             raise ValueError(f"cell {cell_id!r} was already written") from None
 
+        with open(self.spool / f"{cell_id}.bin", "xb") as file:
+            file.write(vector.astype("<f8").tobytes())
+
     def close(self) -> None:
         if os.getpid() != self._pid:
             raise RuntimeError("close() must be called by the process that created the writer")
 
-        names = sorted(os.listdir(self.spool))
-        written = {name.removesuffix(".tif") for name in names}
-        if unknown := written - self.expected:
+        names = os.listdir(self.spool)
+        images = {name.removesuffix(".tif") for name in names if name.endswith(".tif")}
+        vectors = {name.removesuffix(".bin") for name in names if name.endswith(".bin")}
+        stray = set(names) - {f"{name}.tif" for name in images} - {f"{name}.bin" for name in vectors}
+        if unknown := ((images | vectors) - self.expected) | stray:
             raise ValueError(f"unexpected files in the spool, for example {sorted(unknown)[:3]}")
-        if missing := self.expected - written:
+        if missing := self.expected - (images & vectors):
             raise ValueError(f"{len(missing)} cells were not written, for example {sorted(missing)[:3]}")
 
-        paths = [self.spool / name for name in names]
-        with tarfile.open(self.path, "w") as tar, ThreadPoolExecutor(self.threads) as pool:
+        cell_ids = sorted(self.expected)
+        table = numpy.stack([numpy.fromfile(self.spool / f"{cell_id}.bin", dtype="<f8") for cell_id in cell_ids])
+        embedding = pandas.DataFrame(table[:, :len(EMBEDDING_COLUMNS)].astype(numpy.float32), columns=list(EMBEDDING_COLUMNS))
+        embedding.insert(0, "cell_id", cell_ids)
+        embedding.to_parquet(self.directory / PREDICTION_EMBEDDING_FILE_NAME, index=False)
+        features = pandas.DataFrame(table[:, len(EMBEDDING_COLUMNS):], columns=list(FEATURE_NAMES))
+        features.insert(0, "cell_id", cell_ids)
+        features.to_parquet(self.directory / PREDICTION_FEATURES_FILE_NAME, index=False)
+
+        paths = [self.spool / f"{cell_id}.tif" for cell_id in cell_ids]
+        with tarfile.open(self.directory / PREDICTION_IMAGES_FILE_NAME, "w") as tar, ThreadPoolExecutor(self.threads) as pool:
             batch_size = 256
 
             for start in range(0, len(paths), batch_size):  # n at a time, to bound the memory
@@ -253,6 +394,9 @@ class PredictionWriter:
                     tar.addfile(info, io.BytesIO(data))
                     path.unlink()
 
+        for cell_id in cell_ids:
+            (self.spool / f"{cell_id}.bin").unlink()
+
         self.spool.rmdir()
 
 
@@ -260,27 +404,62 @@ def _compress_file(path: Path) -> bytes:
     return gzip.compress(path.read_bytes(), compresslevel=6, mtime=0)
 
 
+def _to_numpy(value: Any) -> npt.NDArray[Any]:
+    if hasattr(value, "detach"):  # a torch tensor, possibly on the GPU
+        value = value.detach()
+
+        if value.is_floating_point():
+            value = value.float()  # numpy has no bfloat16
+
+        value = value.cpu().numpy()
+
+    return numpy.asarray(value)
+
+
 def _as_counts(crop: Any) -> npt.NDArray[numpy.uint16]:
-    if hasattr(crop, "detach"):  # a torch tensor, possibly on the GPU
-        crop = crop.detach()
-
-        if crop.is_floating_point():
-            crop = crop.float()  # numpy has no bfloat16
-
-        crop = crop.cpu().numpy()
-
-    array = numpy.asarray(crop)
+    array = _to_numpy(crop)
 
     if array.shape != CROP_SHAPE:
-        raise ValueError(f"crop of shape {array.shape}, expected {CROP_SHAPE}")
+        raise ValueError(f"image of shape {array.shape}, expected {CROP_SHAPE}")
     if array.dtype == numpy.uint16:
         return array
     if numpy.issubdtype(array.dtype, numpy.floating):
         if not numpy.isfinite(array).all():
-            raise ValueError("crop contains NaN or infinite values")
+            raise ValueError("image contains NaN or infinite values")
         return numpy.round(numpy.clip(array, 0, 1) * 65535).astype(numpy.uint16)
 
-    raise TypeError(f"crop of type {array.dtype}: expected floats (counts / 65535) or uint16 counts")
+    raise TypeError(f"image of type {array.dtype}: expected floats (counts / 65535) or uint16 counts")
+
+
+def _as_embedding(embedding: Any) -> npt.NDArray[numpy.float64]:
+    if isinstance(embedding, Mapping):
+        if set(embedding) != set(TARGETS):
+            raise ValueError(f"embedding keys {sorted(embedding)}, expected {list(TARGETS)}")
+        embedding = [_to_numpy(embedding[target]) for target in TARGETS]
+
+    array = numpy.asarray([_to_numpy(part) for part in embedding] if isinstance(embedding, (list, tuple)) else _to_numpy(embedding), dtype=numpy.float64)
+    if array.shape != (len(TARGETS), EMBEDDING_SIZE):
+        raise ValueError(f"embedding of shape {array.shape}, expected {(len(TARGETS), EMBEDDING_SIZE)}")
+    if not numpy.isfinite(array).all():
+        raise ValueError("embedding contains NaN or infinite values")
+
+    return array
+
+
+def _as_features(features: Any) -> npt.NDArray[numpy.float64]:
+    if isinstance(features, (Mapping, pandas.Series)):
+        if set(features.keys()) != set(FEATURE_NAMES):
+            missing, extra = set(FEATURE_NAMES) - set(features.keys()), set(features.keys()) - set(FEATURE_NAMES)
+            raise ValueError(f"features: missing {sorted(missing)}, unexpected {sorted(extra)}")
+        features = [features[name] for name in FEATURE_NAMES]
+
+    array = numpy.asarray(_to_numpy(features), dtype=numpy.float64)
+    if array.shape != (len(FEATURE_NAMES),):
+        raise ValueError(f"features of shape {array.shape}, expected {(len(FEATURE_NAMES),)}")
+    if numpy.isinf(array).any():
+        raise ValueError("features contain infinite values")
+
+    return array
 
 
 def load_data(
@@ -352,10 +531,7 @@ def execute(
         else:
             infer_dataset = _load_infer_dataset(data_directory_path)
 
-        prediction_writer = PredictionWriter(
-            os.path.join(prediction_directory_path, PREDICTION_FILE_NAME),
-            infer_dataset.cell_ids,
-        )
+        prediction_writer = PredictionWriter(prediction_directory_path, infer_dataset)
 
         smart_call(
             infer_function,
@@ -400,18 +576,30 @@ def _split_local_test(
     dataset: CellDataset[TrainingCell],
     percent: float,
 ) -> "tuple[CellDataset[TrainingCell], CellDataset[Cell]]":
-    """Keeps aside the first `percent` of the training cells of each well (cells are sorted by well, then position)."""
+    """In each well, keeps aside the training cells of the top band that holds `percent` of them.
+
+    Their pixels can show up in the crops of the cells kept for training: the targets are hidden there, down to
+    half a crop below the band, so no pixel of a kept-aside cell is released.
+    """
     keep: list[int] = []
     held: list[int] = []
+    hidden_rows: dict[tuple[str, str], int] = {}
 
-    for _, positions in dataset.metadata.groupby("well", sort=True).indices.items():
+    for (plate, well), positions in dataset.metadata.groupby(["plate", "well"], sort=True).indices.items():
+        ys = dataset.metadata["y"].to_numpy()[positions]
         count = int(round(len(positions) * percent))
-        held.extend(positions[:count])
-        keep.extend(positions[count:])
+        if count == 0:
+            keep.extend(positions)
+            continue
+
+        order = positions[numpy.argsort(ys, kind="stable")]
+        held.extend(order[:count])
+        keep.extend(order[count:])
+        hidden_rows[plate, well] = int(round(ys.max() if count == len(positions) else numpy.sort(ys)[count - 1])) + CROP_SIZE // 2 + 1
 
     keep, held = sorted(keep), sorted(held)
     return (
-        CellDataset(dataset.directory, TrainingCell, dataset.rows[keep], dataset.metadata.iloc[keep]),
+        CellDataset(dataset.directory, TrainingCell, dataset.rows[keep], dataset.metadata.iloc[keep], hidden_rows),
         CellDataset(dataset.directory, Cell, dataset.rows[held], dataset.metadata.iloc[held]),
     )
 
@@ -423,17 +611,18 @@ def _check_prediction_directory(
 ) -> None:
     file_names = set(os.listdir(prediction_directory_path))
 
-    missing = PREDICTION_FILE_NAME not in file_names
-    if missing:
-        context.log(f"missing expected file in prediction directory: {PREDICTION_FILE_NAME}", error=True)
+    missing = [name for name in PREDICTION_FILE_NAMES if name not in file_names]
+    for name in missing:
+        context.log(f"missing expected file in prediction directory: {name}", error=True)
 
-    file_names = sorted(file_names - {PREDICTION_FILE_NAME})
+    file_names = sorted(file_names - set(PREDICTION_FILE_NAMES))
     for file_name in file_names:
-        if file_name.startswith(PREDICTION_FILE_NAME + SPOOL_INFIX):
+        if file_name.startswith(PREDICTION_IMAGES_FILE_NAME + SPOOL_INFIX):
             # not cleaned locally (the cloud starts from an empty directory): left by an interrupted run, never reused
             context.log(f"leftover spool of an interrupted run, it can be deleted: {file_name}")
         else:
             context.log(f"unexpected file in prediction directory: {file_name}", error=True)
 
-    if (missing or file_names) and not context.is_local:
+    unexpected = [name for name in file_names if not name.startswith(PREDICTION_IMAGES_FILE_NAME + SPOOL_INFIX)]
+    if (missing or unexpected) and not context.is_local:
         sys.exit(1)
