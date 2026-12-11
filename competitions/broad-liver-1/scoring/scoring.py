@@ -18,12 +18,19 @@ Broad's `mlc4.scoring` and `mlc4.challenge`, written out here so the scorer only
 The platform gives each target the weighted mean of its metrics marked `score` (the sub-scores, weight 1 each); the
 aggregate metric named after the target is reported too, not counted.
 
-The truth (organizer side) holds, for the scored cells:
-  truth/cells.csv            cell_id and split (val, test) of every cell to infer
-  truth/crops.npz            cell_id, target uint16 [N, 2, 256, 256] (0 outside the cell), cell bool [N, 256, 256]
-  truth/embeddings.parquet   the real embeddings, as prediction_embedding.parquet
-  truth/features.parquet     the real features, as prediction_features.parquet
+The truth (organizer side):
+  truth/cells.csv            every cell to infer: cell_id, split (val, test), and row, its row in the arrays below
+                             (-1 for a cell that is not scored)
+  truth/target.npy           uint16 [N, 2, 256, 256], the real BODIPY and MitoTracker of the scored cells, 0 outside
+                             the cell
+  truth/cell.npy             bool [N, 256, 256], their cell masks
+  truth/embeddings.parquet   the real embeddings of the scored cells, as prediction_embedding.parquet
+  truth/features.parquet     their real features, as prediction_features.parquet
   truth/reference.json       the training references: pixel medians and means, DINOv2 centers, feature standardizer
+
+Scoring streams: the images are read from the TAR one by one and scored CHUNK_SIZE cells at a time against the truth
+arrays, opened as memory maps, so the memory does not grow with the number of cells. Only the two tables (submitted
+and real embeddings and features) are read whole.
 """
 
 import json
@@ -194,58 +201,77 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
     """One row per scored cell and channel: the part scores and the two leaderboard scores."""
 
     with tracer.log("Load the truth"):
-        cells = pandas.read_csv(os.path.join(truth_directory_path, "cells.csv"), usecols=["cell_id"])
-        expected_ids = set(cells["cell_id"].astype(str))
+        cells = pandas.read_csv(os.path.join(truth_directory_path, "cells.csv"), usecols=["cell_id", "row"])
+        cells["cell_id"] = cells["cell_id"].astype(str)
+        expected_ids = set(cells["cell_id"])
+        truth_row: dict[str, int] = {
+            cell_id: int(row) for cell_id, row in zip(cells["cell_id"], cells["row"]) if row >= 0
+        }
 
-        with numpy.load(os.path.join(truth_directory_path, "crops.npz")) as crops:
-            scored_ids: list[str] = [str(cell_id) for cell_id in crops["cell_id"]]
-            true_images: UInt16Array = crops["target"]
-            true_cells: BoolArray = crops["cell"]
+        true_images: UInt16Array = numpy.load(os.path.join(truth_directory_path, "target.npy"), mmap_mode="r")
+        true_cells: BoolArray = numpy.load(os.path.join(truth_directory_path, "cell.npy"), mmap_mode="r")
+        if len(true_images) != len(truth_row) or len(true_cells) != len(truth_row):
+            raise ValueError(f"truth: {len(truth_row)} scored cells, but {len(true_images)} targets and {len(true_cells)} masks")
 
         with open(os.path.join(truth_directory_path, "reference.json")) as file:
             reference: Reference = json.load(file)
 
-        true_embedding = pandas.read_parquet(os.path.join(truth_directory_path, "embeddings.parquet")).set_index("cell_id").loc[scored_ids]
-        true_features = pandas.read_parquet(os.path.join(truth_directory_path, "features.parquet")).set_index("cell_id").loc[scored_ids]
+        true_embedding = pandas.read_parquet(os.path.join(truth_directory_path, "embeddings.parquet")).set_index("cell_id")
+        true_features = pandas.read_parquet(os.path.join(truth_directory_path, "features.parquet")).set_index("cell_id")
 
-    with tracer.log("Load the prediction"):
-        embedding = _read_embeddings(os.path.join(prediction_directory_path, PREDICTION_EMBEDDING_FILE_NAME), expected_ids).loc[scored_ids]
-        features = _read_features(os.path.join(prediction_directory_path, PREDICTION_FEATURES_FILE_NAME), expected_ids).loc[scored_ids]
-
-        position = {cell_id: index for index, cell_id in enumerate(scored_ids)}
-        images: UInt16Array = numpy.zeros((len(scored_ids), len(TARGETS), CROP_SIZE, CROP_SIZE), numpy.uint16)
-        for cell_id, image in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), expected_ids):
-            if cell_id in position:
-                images[position[cell_id]] = image
+    with tracer.log("Load the submitted tables"):
+        embedding = _read_embeddings(os.path.join(prediction_directory_path, PREDICTION_EMBEDDING_FILE_NAME), expected_ids)
+        features = _read_features(os.path.join(prediction_directory_path, PREDICTION_FEATURES_FILE_NAME), expected_ids)
 
     standardizer = _Standardizer(reference["standardizer"])
     parts: list[pandas.DataFrame] = []
-    with tracer.log("Score"):
-        for start in range(0, len(scored_ids), CHUNK_SIZE):
-            rows = slice(start, start + CHUNK_SIZE)
-            target, cell = true_images[rows], true_cells[rows]
 
-            for channel, name in enumerate(TARGETS):
-                median, mean = reference["pixel"][name]
-                table = pandas.DataFrame(pixel_scores_per_cell(images[rows, channel], target[:, channel], cell, median, mean))
-                table.insert(0, "channel", name)
-                table.insert(0, "cell_id", scored_ids[rows])
-                table["pixel_score"] = _weighted(table, PIXEL_WEIGHTS)
+    def score_chunk(cell_ids: list[str], images: UInt16Array) -> None:
+        rows = numpy.array([truth_row[cell_id] for cell_id in cell_ids])
+        order = numpy.argsort(rows)  # a memory map reads faster in row order
+        cell_ids, images, rows = [cell_ids[i] for i in order], images[order], rows[order]
+        target, cell = numpy.asarray(true_images[rows]), numpy.asarray(true_cells[rows])
 
-                columns = [f"{name}_{index}" for index in range(EMBEDDING_SIZE)]
-                table["dino_centred"] = cosine_per_cell(
-                    embedding[columns].to_numpy(numpy.float64)[rows],
-                    true_embedding[columns].to_numpy(numpy.float64)[rows],
-                    numpy.asarray(reference["dino_center"][name], numpy.float64),
-                )
+        for channel, name in enumerate(TARGETS):
+            median, mean = reference["pixel"][name]
+            table = pandas.DataFrame(pixel_scores_per_cell(images[:, channel], target[:, channel], cell, median, mean))
+            table.insert(0, "channel", name)
+            table.insert(0, "cell_id", cell_ids)
+            table["pixel_score"] = _weighted(table, PIXEL_WEIGHTS)
 
-                names = FEATURES[name]
-                table["feature_cosine"] = cosine_per_cell(
-                    standardizer(features[list(names)].to_numpy(numpy.float64)[rows], names),
-                    standardizer(true_features[list(names)].to_numpy(numpy.float64)[rows], names),
-                )
-                table["embedding_score"] = _weighted(table, EMBEDDING_WEIGHTS)
-                parts.append(table)
+            columns = [f"{name}_{index}" for index in range(EMBEDDING_SIZE)]
+            table["dino_centred"] = cosine_per_cell(
+                embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
+                true_embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
+                numpy.asarray(reference["dino_center"][name], numpy.float64),
+            )
+
+            names = FEATURES[name]
+            table["feature_cosine"] = cosine_per_cell(
+                standardizer(features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names),
+                standardizer(true_features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names),
+            )
+            table["embedding_score"] = _weighted(table, EMBEDDING_WEIGHTS)
+            parts.append(table)
+
+    with tracer.log("Score the images, while reading them"):
+        chunk_ids: list[str] = []
+        chunk_images: list[UInt16Array] = []
+        for cell_id, image in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), expected_ids):
+            if cell_id not in truth_row:
+                continue  # checked, not scored
+
+            chunk_ids.append(cell_id)
+            chunk_images.append(image)
+            if len(chunk_ids) == CHUNK_SIZE:
+                score_chunk(chunk_ids, numpy.stack(chunk_images))
+                chunk_ids, chunk_images = [], []
+
+        if chunk_ids:
+            score_chunk(chunk_ids, numpy.stack(chunk_images))
+
+    if sum(len(part) for part in parts) != len(truth_row) * len(TARGETS):
+        raise ValueError("not every scored cell was scored")
 
     return pandas.concat(parts, ignore_index=True)
 
