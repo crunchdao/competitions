@@ -364,25 +364,33 @@ def pixel_scores_per_cell(
     mask): mae_score = 1 - MAE / MAE of predicting the median, rmse_score = 1 - RMSE / RMSE of predicting the mean,
     cosine_score = (cos - cos_ref) / (1 - cos_ref) with cos_ref the cosine of any constant.
 
-    pred, true: [N, S, S] counts; cell: [N, S, S]; median, mean: of the training pixels, in counts / 65535."""
-    m = cell.astype(numpy.float64)
-    n = m.sum((1, 2))
-    p = pred.astype(numpy.float64) / 65535 * m
-    t = true.astype(numpy.float64) / 65535 * m
+    pred, true: [N, S, S] counts; cell: [N, S, S]; median, mean: of the training pixels, in counts / 65535.
 
-    def mean_over(x: FloatArray) -> FloatArray:
-        return (x * m).sum((1, 2)) / n
+    Only the pixels of the masks are read (a cell covers about 14% of its crop): they are taken out cell after cell,
+    then summed per cell."""
+    cell = numpy.asarray(cell, dtype=bool)  # a mask, never indices
+    n = cell.sum((1, 2))
+    p = pred[cell].astype(numpy.float64) / 65535
+    t = true[cell].astype(numpy.float64) / 65535
+    starts = numpy.concatenate([[0], numpy.cumsum(n)[:-1]])
+    nonempty = n > 0
 
-    def norm(x: FloatArray) -> FloatArray:
-        return numpy.sqrt((x ** 2).sum((1, 2)))
+    def total(x: FloatArray) -> FloatArray:
+        """The sum of each cell's pixels of x, [N] (0 for an empty mask)."""
+        out = numpy.zeros(len(n))
+        if x.size:
+            out[nonempty] = numpy.add.reduceat(x, starts[nonempty])
+        return out
 
     with numpy.errstate(divide="ignore", invalid="ignore"):
-        mae, rmse = mean_over(numpy.abs(p - t)), numpy.sqrt(mean_over((p - t) ** 2))
-        cos = (p * t).sum((1, 2)) / numpy.maximum(norm(p) * norm(t), 1e-12)
-        cos_ref = t.sum((1, 2)) / numpy.maximum(numpy.sqrt(n) * norm(t), 1e-12)  # any constant prediction
+        d = p - t
+        mae, rmse = total(numpy.abs(d)) / n, numpy.sqrt(total(d * d) / n)
+        norm_p, norm_t = numpy.sqrt(total(p * p)), numpy.sqrt(total(t * t))
+        cos = total(p * t) / numpy.maximum(norm_p * norm_t, 1e-12)
+        cos_ref = total(t) / numpy.maximum(numpy.sqrt(n) * norm_t, 1e-12)  # any constant prediction
         return {
-            "mae_score": numpy.clip(1 - mae / mean_over(numpy.abs(t - median * m)), 0, 1),
-            "rmse_score": numpy.clip(1 - rmse / numpy.sqrt(mean_over((t - mean * m) ** 2)), 0, 1),
+            "mae_score": numpy.clip(1 - mae / (total(numpy.abs(t - median)) / n), 0, 1),
+            "rmse_score": numpy.clip(1 - rmse / numpy.sqrt(total((t - mean) ** 2) / n), 0, 1),
             "cosine_score": numpy.clip((cos - cos_ref) / (1 - cos_ref), 0, 1),
         }
 
