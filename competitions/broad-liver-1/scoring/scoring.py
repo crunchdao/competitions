@@ -35,16 +35,19 @@ cells to infer in infer/cells.csv, and every held-out cell in truth/cells.csv wh
   truth/reference.json       the training references: pixel medians and means, DINOv2 centers, feature standardizer
 
 Scoring streams: the images are read from the TAR one by one and scored CHUNK_SIZE cells at a time against the truth
-arrays, opened as memory maps, so the memory does not grow with the number of cells. Only the two tables (submitted
-and real embeddings and features) are read whole.
+arrays, opened as memory maps, so the memory does not grow with the number of cells. The pixel scores of the chunks are
+computed by SCORING_WORKERS threads (NumPy releases the GIL); the results do not depend on their number. Only the two
+tables (submitted and real embeddings and features) are read whole.
 """
 
+import collections
 import json
 import os
 import struct
 import tarfile
 import zlib
 from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import NamedTuple, TypedDict
 
 import crunch.utils
@@ -106,7 +109,8 @@ SUFFIX = ".tif.gz"
 IMAGE_BYTES = len(TARGETS) * CROP_SIZE * CROP_SIZE * 2
 MAX_TIFF_BYTES = IMAGE_BYTES + 4096  # the pixels and a few headers
 MAX_MEMBER_BYTES = 288 * 1024  # gzip of incompressible pixels is a little larger than the pixels
-CHUNK_SIZE = 500
+SCORING_WORKERS = max(1, min(4, os.cpu_count() or 1))  # threads computing the pixel scores
+CHUNK_SIZE = 125  # cells per chunk: the float64 temporaries take about 5 MB per cell, so 4 chunks in flight take ~2.5 GB
 
 # TIFF tags read by _decode_tiff
 TAG_IMAGE_WIDTH, TAG_IMAGE_LENGTH, TAG_BITS_PER_SAMPLE, TAG_COMPRESSION = 256, 257, 258, 259
@@ -260,41 +264,61 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
     standardizer = _Standardizer(reference["standardizer"])
     parts: list[pandas.DataFrame] = []
 
-    def score_chunk(cell_ids: list[str], images: UInt16Array) -> None:
+    def score_pixels(cell_ids: list[str], images: UInt16Array) -> list[pandas.DataFrame]:
+        """The pixel scores of a chunk, one table per channel. Runs in a worker thread: NumPy only (it releases the GIL
+        in the array operations), on the shared read-only memory maps; no pandas lookup in the shared tables."""
         rows = numpy.array([truth_row[cell_id] for cell_id in cell_ids])
         order = numpy.argsort(rows)  # a memory map reads faster in row order
         cell_ids, images, rows = [cell_ids[i] for i in order], images[order], rows[order]
         target, cell = numpy.asarray(true_images[rows]), numpy.asarray(true_cells[rows])
 
+        tables: list[pandas.DataFrame] = []
         for channel, name in enumerate(TARGETS):
             median, mean = reference["pixel"][name]
             table = pandas.DataFrame(pixel_scores_per_cell(images[:, channel], target[:, channel], cell, median, mean))
             table.insert(0, "channel", name)
             table.insert(0, "cell_id", cell_ids)
             table["pixel_score"] = _weighted(table, PIXEL_WEIGHTS)
+            tables.append(table)
+        return tables
 
-            columns = [f"{name}_{index}" for index in range(EMBEDDING_SIZE)]
-            table["dino_centred"] = cosine_per_cell(
-                embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
-                true_embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
-                numpy.asarray(reference["dino_center"][name], numpy.float64),
-            )
+    def add_embedding_scores(table: pandas.DataFrame) -> pandas.DataFrame:
+        """The embedding scores of a chunk's table of one channel, in the main thread (pandas lookups)."""
+        name = str(table["channel"].iloc[0])
+        cell_ids = table["cell_id"].tolist()
 
-            names = FEATURES[name]
-            true_standardized = standardizer(true_features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names)
-            feature_cosine = cosine_per_cell(
-                standardizer(features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names),
-                true_standardized,
-            )
-            # a cell whose real features of this channel are all missing has an all-zero standardized vector: its
-            # cosine would be 0 whatever the prediction, so it is left out of the feature score (NaN, skipped by the
-            # means); its other scores count as usual
-            feature_cosine[~(true_standardized != 0).any(axis=1)] = numpy.nan
-            table["feature_cosine"] = feature_cosine
-            table["embedding_score"] = _weighted(table, EMBEDDING_WEIGHTS)
-            parts.append(table)
+        columns = [f"{name}_{index}" for index in range(EMBEDDING_SIZE)]
+        table["dino_centred"] = cosine_per_cell(
+            embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
+            true_embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
+            numpy.asarray(reference["dino_center"][name], numpy.float64),
+        )
 
-    with tracer.log("Score the images, while reading them"):
+        names = FEATURES[name]
+        true_standardized = standardizer(true_features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names)
+        feature_cosine = cosine_per_cell(
+            standardizer(features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names),
+            true_standardized,
+        )
+        # a cell whose real features of this channel are all missing has an all-zero standardized vector: its cosine
+        # would be 0 whatever the prediction, so it is left out of the feature score (NaN, skipped by the means); its
+        # other scores count as usual
+        feature_cosine[~(true_standardized != 0).any(axis=1)] = numpy.nan
+        table["feature_cosine"] = feature_cosine
+        table["embedding_score"] = _weighted(table, EMBEDDING_WEIGHTS)
+        return table
+
+    # the images are read and decoded here, and each chunk's pixel scores are computed by one of SCORING_WORKERS
+    # threads; at most SCORING_WORKERS chunks are in flight (plus the one being read), and their results are collected
+    # in the order of the chunks, so the table is the same as with one thread
+    with tracer.log("Score the images, while reading them"), ThreadPoolExecutor(SCORING_WORKERS) as pool:
+        pending: collections.deque[Future[list[pandas.DataFrame]]] = collections.deque()
+
+        def submit(cell_ids: list[str], images: list[UInt16Array]) -> None:
+            pending.append(pool.submit(score_pixels, cell_ids, numpy.stack(images)))
+            while len(pending) > SCORING_WORKERS:
+                parts.extend(add_embedding_scores(table) for table in pending.popleft().result())
+
         chunk_ids: list[str] = []
         chunk_images: list[UInt16Array] = []
         for cell_id, image in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), cell_sets):
@@ -304,11 +328,14 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
             chunk_ids.append(cell_id)
             chunk_images.append(image)
             if len(chunk_ids) == CHUNK_SIZE:
-                score_chunk(chunk_ids, numpy.stack(chunk_images))
+                submit(chunk_ids, chunk_images)
                 chunk_ids, chunk_images = [], []
 
         if chunk_ids:
-            score_chunk(chunk_ids, numpy.stack(chunk_images))
+            submit(chunk_ids, chunk_images)
+
+        while pending:
+            parts.extend(add_embedding_scores(table) for table in pending.popleft().result())
 
     if sum(len(part) for part in parts) != len(truth_row) * len(TARGETS):
         raise ValueError("not every scored cell was scored")
