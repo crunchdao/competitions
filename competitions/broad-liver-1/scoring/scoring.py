@@ -66,7 +66,7 @@ PREDICTION_IMAGES_FILE_NAME = "prediction_images.tar"
 PREDICTION_EMBEDDING_FILE_NAME = "prediction_embedding.parquet"
 PREDICTION_FEATURES_FILE_NAME = "prediction_features.parquet"
 PREDICTION_FILE_NAMES = frozenset({PREDICTION_IMAGES_FILE_NAME, PREDICTION_EMBEDDING_FILE_NAME, PREDICTION_FEATURES_FILE_NAME})
-IGNORED_FILE_NAMES = frozenset({"Method description.md"})  # copied into the prediction by the COPY runtime
+IGNORED_FILE_NAMES = frozenset({"method description.md"})
 
 METRIC_COLUMNS_BY_TARGET: dict[str, dict[str, str]] = {  # target -> metric -> column of summary()
     "pixel-score": {
@@ -174,7 +174,7 @@ def check(
     with tracer.log("Ensure files"):
         difference = delta_message(
             PREDICTION_FILE_NAMES,
-            set(os.listdir(prediction_directory_path)) - IGNORED_FILE_NAMES,
+            {name for name in os.listdir(prediction_directory_path) if name.casefold() not in IGNORED_FILE_NAMES},
         )
 
         if difference:
