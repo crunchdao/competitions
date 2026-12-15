@@ -8,7 +8,8 @@ A prediction is three files (written by the runner's `PredictionWriter`):
 Two leaderboards, each computed per cell and channel (BODIPY, MitoTracker), averaged over the cells, then over the two
 channels:
   pixel-score      inside the cell mask, the mean of mae_score, rmse_score and cosine_score, each 0 for a trivial
-                   prediction and 1 when exact
+                   prediction, 1 when exact, and negative when worse than trivial, down to PIXEL_SCORE_FLOOR (a cell
+                   whose real crop is flat inside its mask has no cosine_score, as any constant is then exact)
   embedding-score  the mean of dino_centred (cosine of the submitted and real DINOv2 embeddings, after subtracting
                    the mean training embedding) and feature_cosine (cosine of the standardized submitted and real
                    handcrafted features of the channel; a cell whose real features of the channel are all missing is
@@ -103,6 +104,7 @@ FEATURE_NAMES = FEATURES["BODIPY"] + FEATURES["MitoTracker"]
 EMBEDDING_COLUMNS = tuple(f"{target}_{index}" for target in TARGETS for index in range(EMBEDDING_SIZE))
 ZERO_IF_MISSING = ("Thr_LD_", "LD_Area", "Unmix_LD_", "NucLipid")  # no droplet means 0
 PIXEL_WEIGHTS: dict[str, float] = {"mae_score": 1 / 3, "rmse_score": 1 / 3, "cosine_score": 1 / 3}
+PIXEL_SCORE_FLOOR = -1.0  # a part score worse than its trivial reference goes below 0, down to this (twice its error)
 EMBEDDING_WEIGHTS: dict[str, float] = {"dino_centred": 0.5, "feature_cosine": 0.5}
 
 SUFFIX = ".tif.gz"
@@ -360,9 +362,11 @@ def pixel_scores_per_cell(
     median: float,
     mean: float,
 ) -> dict[str, FloatArray]:
-    """Pixel metrics of each cell over its own mask, in units of 65535 counts, each [N] in [0, 1] (NaN for an empty
-    mask): mae_score = 1 - MAE / MAE of predicting the median, rmse_score = 1 - RMSE / RMSE of predicting the mean,
-    cosine_score = (cos - cos_ref) / (1 - cos_ref) with cos_ref the cosine of any constant.
+    """Pixel metrics of each cell over its own mask, in units of 65535 counts, each [N] in [PIXEL_SCORE_FLOOR, 1] (NaN
+    for an empty mask): mae_score = 1 - MAE / MAE of predicting the median, rmse_score = 1 - RMSE / RMSE of predicting
+    the mean, cosine_score = (cos - cos_ref) / (1 - cos_ref) with cos_ref the cosine of any constant (NaN where the real
+    crop is flat inside the mask, since every constant is then exact). A part is negative when worse than its
+    reference; the floor bounds what one cell with a tiny reference error weighs in the mean over the cells.
 
     pred, true: [N, S, S] counts; cell: [N, S, S]; median, mean: of the training pixels, in counts / 65535.
 
@@ -382,6 +386,13 @@ def pixel_scores_per_cell(
             out[nonempty] = numpy.add.reduceat(x, starts[nonempty])
         return out
 
+    flat = numpy.zeros(len(n), dtype=bool)
+    if t.size:
+        flat[nonempty] = numpy.maximum.reduceat(t, starts[nonempty]) == numpy.minimum.reduceat(t, starts[nonempty])
+
+    def clip(x: FloatArray) -> FloatArray:
+        return numpy.clip(x, PIXEL_SCORE_FLOOR, 1)
+
     with numpy.errstate(divide="ignore", invalid="ignore"):
         d = p - t
         mae, rmse = total(numpy.abs(d)) / n, numpy.sqrt(total(d * d) / n)
@@ -389,9 +400,9 @@ def pixel_scores_per_cell(
         cos = total(p * t) / numpy.maximum(norm_p * norm_t, 1e-12)
         cos_ref = total(t) / numpy.maximum(numpy.sqrt(n) * norm_t, 1e-12)  # any constant prediction
         return {
-            "mae_score": numpy.clip(1 - mae / (total(numpy.abs(t - median)) / n), 0, 1),
-            "rmse_score": numpy.clip(1 - rmse / numpy.sqrt(total((t - mean) ** 2) / n), 0, 1),
-            "cosine_score": numpy.clip((cos - cos_ref) / (1 - cos_ref), 0, 1),
+            "mae_score": clip(1 - mae / (total(numpy.abs(t - median)) / n)),
+            "rmse_score": clip(1 - rmse / numpy.sqrt(total((t - mean) ** 2) / n)),
+            "cosine_score": numpy.where(flat, numpy.nan, clip((cos - cos_ref) / (1 - cos_ref))),
         }
 
 
@@ -436,8 +447,11 @@ class _Standardizer:
 
 
 def _weighted(scores: pandas.DataFrame, weights: Mapping[str, float]) -> "pandas.Series[float]":
-    total = sum(weights.values())
-    return sum((weight * scores[key] for key, weight in weights.items()), pandas.Series(0.0, index=scores.index)) / total
+    """The weighted mean of the columns; a NaN is left out and the others reweighted (NaN only if all are)."""
+    present = {key: scores[key].notna() for key in weights}
+    total = sum((weight * present[key] for key, weight in weights.items()), pandas.Series(0.0, index=scores.index))
+    weighted = sum((weight * scores[key].fillna(0.0) for key, weight in weights.items()), pandas.Series(0.0, index=scores.index))
+    return weighted / total.where(total > 0)
 
 
 def _read_embeddings(path: str, cell_sets: CellSets) -> pandas.DataFrame:
