@@ -55,6 +55,7 @@ TRAIN_DIRECTORY_NAME = "train"
 INFER_DIRECTORY_NAME = "infer"
 WELLS_DIRECTORY_NAME = "wells"
 DINO_DIRECTORY_NAME = "dinov2-small"
+FEATURE_MODELS_DIRECTORY_NAME = "feature-models"
 LOCAL_TEST_PERCENT_NAME = "LOCAL_TEST_PERCENT"
 
 CONDITIONS = (
@@ -500,6 +501,7 @@ def execute(
     default_values = {
         "model_directory_path": model_directory_path,
         "dino_directory_path": os.path.join(data_directory_path, DINO_DIRECTORY_NAME),
+        "feature_models_directory_path": os.path.join(data_directory_path, FEATURE_MODELS_DIRECTORY_NAME),
     }
 
     local_test_percent = _get_local_test_percent(module) if context.is_local else 0.0
