@@ -25,6 +25,7 @@ import io
 import json
 import mmap
 import os
+import shutil
 import sys
 import tarfile
 import tempfile
@@ -321,7 +322,7 @@ class PredictionWriter:
     to the files, with a unique random name (`prediction_images.tar.spool-1a2b3c4d`), so a spool left by an interrupted
     run is never reused. Its files are created exclusively ("xb"): writing a cell twice fails, even from two processes.
     `close()` (runner side) checks that every cell is there, then packs the images in sorted order, gzip-compressed by a
-    few threads, and writes the two tables.
+    few threads, and writes the two tables. `discard()` (runner side) deletes the spool, whatever happened before.
     """
 
     def __init__(self, directory: "str | Path", dataset: "CellDataset[Any]", threads: int = 4) -> None:
@@ -398,6 +399,9 @@ class PredictionWriter:
             (self.spool / f"{cell_id}.bin").unlink()
 
         self.spool.rmdir()
+
+    def discard(self) -> None:
+        shutil.rmtree(self.spool, ignore_errors=True)
 
 
 def _compress_file(path: Path) -> bytes:
@@ -476,6 +480,8 @@ def run(
     data_directory_path: str,
     prediction_directory_path: str,
 ):
+    _delete_leftover_spools(prediction_directory_path)
+
     if context.force_first_train:
         context.execute(
             command="train",
@@ -534,16 +540,19 @@ def execute(
 
         prediction_writer = PredictionWriter(prediction_directory_path, infer_dataset)
 
-        smart_call(
-            infer_function,
-            default_values,
-            {
-                "dataset": infer_dataset,
-                "prediction_writer": prediction_writer,
-            },
-        )
+        try:
+            smart_call(
+                infer_function,
+                default_values,
+                {
+                    "dataset": infer_dataset,
+                    "prediction_writer": prediction_writer,
+                },
+            )
 
-        prediction_writer.close()
+            prediction_writer.close()
+        finally:
+            prediction_writer.discard()
 
     return {
         "train": train,
@@ -605,6 +614,13 @@ def _split_local_test(
     )
 
 
+def _delete_leftover_spools(prediction_directory_path: str) -> None:
+    """A killed run cannot delete its spool: `crunch push-prediction` would upload it with the prediction files."""
+
+    for path in Path(prediction_directory_path).glob(f"{PREDICTION_IMAGES_FILE_NAME}{SPOOL_INFIX}*"):
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def _check_prediction_directory(
     *,
     context: "RunnerContext",
@@ -616,14 +632,9 @@ def _check_prediction_directory(
     for name in missing:
         context.log(f"missing expected file in prediction directory: {name}", error=True)
 
-    file_names = sorted(file_names - set(PREDICTION_FILE_NAMES))
-    for file_name in file_names:
-        if file_name.startswith(PREDICTION_IMAGES_FILE_NAME + SPOOL_INFIX):
-            # not cleaned locally (the cloud starts from an empty directory): left by an interrupted run, never reused
-            context.log(f"leftover spool of an interrupted run, it can be deleted: {file_name}")
-        else:
-            context.log(f"unexpected file in prediction directory: {file_name}", error=True)
+    unexpected = sorted(file_names - set(PREDICTION_FILE_NAMES))
+    for name in unexpected:
+        context.log(f"unexpected file in prediction directory: {name}", error=True)
 
-    unexpected = [name for name in file_names if not name.startswith(PREDICTION_IMAGES_FILE_NAME + SPOOL_INFIX)]
     if (missing or unexpected) and not context.is_local:
         sys.exit(1)

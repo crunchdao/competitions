@@ -12,6 +12,8 @@ class ParticipantVisibleError(Exception):
     pass
 
 
+SPOOL_PREFIX = "prediction_images.tar.spool-"  # see `PredictionWriter` in runner.py
+
 tracer = crunch.utils.Tracer()
 
 
@@ -19,6 +21,13 @@ def check(
     submission_files: List[File],
     model_files: List[File],
 ):
+    with tracer.log("Finding leftover files"):
+        for file in submission_files:
+            directory_name = next((part for part in file.path.split("/") if part.startswith(SPOOL_PREFIX)), None)
+
+            if directory_name is not None:
+                raise ParticipantVisibleError(f"`{directory_name}` contains the temporary files of an interrupted run, please delete this directory.")
+
     with tracer.log("Finding report file"):
         report_md_file_path = "Method description.md"
         report_md_file = find_file_by_path(submission_files, report_md_file_path)
