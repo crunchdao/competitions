@@ -17,7 +17,7 @@ The writer produces the three files of a prediction:
 Local test: the notebook sets `LOCAL_TEST_PERCENT` (a share from 0 to 1). In each well, the cells of the top band
 holding that share of its training cells are kept aside: `train()` does not see them (their pixels are hidden in the
 other crops too), and `infer()` predicts them, so the notebook can score the predictions against the real channels.
-Missing or invalid means 0: `infer()` then predicts the cells to infer, as in the cloud.
+Without it, or with 0, `infer()` predicts the cells to infer, as in the cloud. An invalid value stops the test.
 """
 
 import gzip
@@ -625,9 +625,12 @@ def _get_local_test_percent(module: "UserModule") -> float:
         print(f"local test: `{LOCAL_TEST_PERCENT_NAME}` is not set, using 0: `infer()` will predict the cells to infer")
         return 0.0
 
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 1:
-        print(f"local test: `{LOCAL_TEST_PERCENT_NAME}` must be a number from 0 to 1, got {value!r}: using 0")
-        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1:
+        hint = ""
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 1 <= value < 100:
+            hint = f" For {value:g}%, write `{LOCAL_TEST_PERCENT_NAME} = {value / 100:g}`."
+
+        raise ValueError(f"`{LOCAL_TEST_PERCENT_NAME}` is a share of the training cells, from 0 to 1 (1 excluded), but it is {value!r}.{hint}")
 
     return float(value)
 
