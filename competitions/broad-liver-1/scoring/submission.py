@@ -84,15 +84,15 @@ def check(
 
         for section in sections:
             matches = re.findall(
-                r"^#+ *" + section + "$",
+                r"^#+[ \t]*" + section + r"[ \t]*:?[ \t]*$",
                 content,
                 flags=re.IGNORECASE | re.MULTILINE,
             )
 
             if len(matches) == 0:
-                raise ParticipantVisibleError(f"`{report_md_file_path}` must contain a section titled `{section}`.")
+                raise ParticipantVisibleError(f"`{report_md_file_path}` must contain a section titled `# {section}`, alone on its line.")
             elif len(matches) > 1:
-                raise ParticipantVisibleError(f"`{report_md_file_path}` must not contain multiple section titled `{section}`.")
+                raise ParticipantVisibleError(f"`{report_md_file_path}` must not contain multiple sections titled `{section}`.")
 
     with tracer.log("Counting non blank lines"):
         sentence_count = 0
