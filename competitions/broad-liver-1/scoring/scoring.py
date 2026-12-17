@@ -464,7 +464,7 @@ def _read_embeddings(path: str, cell_sets: CellSets) -> pandas.DataFrame:
 
 
 def _read_features(path: str, cell_sets: CellSets) -> pandas.DataFrame:
-    """The submitted features, indexed by cell_id; NaN is allowed (scored as the median cell), infinities are not."""
+    """The submitted features, indexed by cell_id; NaN is allowed (0 for the droplet features of ZERO_IF_MISSING, the median for the others), infinities are not."""
     table = _read_table(path, "features", cell_sets, FEATURE_NAMES)
     if numpy.isinf(table.to_numpy(numpy.float64)).any():
         raise ParticipantVisibleError("features: infinite values")
