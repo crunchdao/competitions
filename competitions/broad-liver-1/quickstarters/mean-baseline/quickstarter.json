@@ -1,6 +1,6 @@
 {
     "title": "Mean Baseline",
-    "description": "Predicts every cell as the average training cell of its condition. No GPU needed: the quickest way to a first submission.",
+    "description": "Predicts every cell as the average training cell of its condition.",
     "authors": [
         {
             "name": "CrunchDAO",
