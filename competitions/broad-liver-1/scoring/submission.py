@@ -61,27 +61,16 @@ def check(
             raise ParticipantVisibleError(f"`{report_md_file_path}` is too big, maximum is {max_size} but file is {size}.")
 
     with tracer.log("Getting content"):
-        content = report_md_file.text
+        try:
+            content = report_md_file.text
+        except UnicodeDecodeError:
+            raise ParticipantVisibleError(f"`{report_md_file_path}` must be saved with the UTF-8 encoding.")
 
         if content is None:
             raise ParticipantVisibleError(f"`{report_md_file_path}` is not being detected as a regular text file.")
 
         # Windows line ending is breaking on the server?
         content = content.replace("\r", "")
-
-    with tracer.log("Ensure only ASCII"):
-        equivalences = {
-            "“": '"',
-            "”": '"',
-            "‘": "'",
-            "’": "'",
-        }
-
-        for non_ascii, ascii_equivalent in equivalences.items():
-            content = content.replace(non_ascii, ascii_equivalent)
-
-        if not content.isascii():
-            raise ParticipantVisibleError(f"`{report_md_file_path}` must contain only ASCII characters.")
 
     with tracer.log("Remove all comments"):
         content = re.sub(r"<!--.+?-->", r"", content)
