@@ -344,12 +344,14 @@ class PredictionWriter:
           {"BODIPY": [384], "MitoTracker": [384]}).
         - `features`: the 23 handcrafted features, [23] in `FEATURE_NAMES` order (or a mapping name -> value). NaN
           is allowed (a feature that cannot be measured), infinities are not.
+
+        An image that is clearly in the wrong unit is refused: see `_as_counts`.
         """
         if cell_id not in self.expected:
             raise KeyError(f"cell {cell_id!r} is not one of the cells to infer")
 
         # everything is checked before the first file is created: an invalid call must not leave a file behind
-        counts = _as_counts(image) * self.dataset.cell_mask(cell_id)
+        counts = _as_counts(image, self.dataset.cell_mask(cell_id))
         vector = numpy.concatenate([_as_embedding(embedding).ravel(), _as_features(features)])
 
         try:
@@ -421,19 +423,42 @@ def _to_numpy(value: Any) -> npt.NDArray[Any]:
     return numpy.asarray(value)
 
 
-def _as_counts(crop: Any) -> npt.NDArray[numpy.uint16]:
+def _as_counts(crop: Any, cell_mask: npt.NDArray[numpy.bool_]) -> npt.NDArray[numpy.uint16]:
+    """The counts inside the cell, 0 outside. An image in the wrong unit would be scored without any other sign than a bad
+    score, so it is refused. Only the pixels of the cell are checked, and a few of them can be far out of [0, 1]: they are clipped."""
     array = _to_numpy(crop)
 
     if array.shape != CROP_SHAPE:
         raise ValueError(f"image of shape {array.shape}, expected {CROP_SHAPE}")
-    if array.dtype == numpy.uint16:
-        return array
-    if numpy.issubdtype(array.dtype, numpy.floating):
-        if not numpy.isfinite(array).all():
-            raise ValueError("image contains NaN or infinite values")
-        return numpy.round(numpy.clip(array, 0, 1) * 65535).astype(numpy.uint16)
 
-    raise TypeError(f"image of type {array.dtype}: expected floats (counts / 65535) or uint16 counts")
+    if array.dtype == numpy.uint16:
+        values = array[:, cell_mask]
+        if values.size and values.max() == 1:
+            raise ValueError("images with only 0 and 1: raw counts go up to 65535. Multiply by 65535 before converting to uint16")
+
+        return array * cell_mask
+
+    if not numpy.issubdtype(array.dtype, numpy.floating):
+        raise TypeError(f"image of type {array.dtype}: expected floats (counts / 65535) or uint16 counts")
+
+    values = array[:, cell_mask]
+    if not numpy.isfinite(values).all():
+        raise ValueError("image contains NaN or infinite values inside the cell")
+
+    if values.size:
+        low, high = float(values.min()), float(values.max())
+        if ((values < -1) | (values > 2)).mean() > 0.01:
+            raise ValueError(
+                f"image with values from {low:.6g} to {high:.6g}: decimal numbers must be in counts / 65535, from 0 to 1. "
+                "If these are raw counts, divide them by 65535, or round them and convert them to uint16"
+            )
+        if 0 < max(-low, high) < 0.5 / 65535:
+            raise ValueError(
+                f"image with values up to {high:.3g}, which all round to 0: decimal numbers must be in counts / 65535. "
+                "Were they divided by 65535 twice?"
+            )
+
+    return numpy.round(numpy.clip(numpy.where(cell_mask, array, 0), 0, 1) * 65535).astype(numpy.uint16)
 
 
 def _as_embedding(embedding: Any) -> npt.NDArray[numpy.float64]:
