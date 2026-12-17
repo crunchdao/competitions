@@ -73,7 +73,7 @@ def check(
         content = content.replace("\r", "")
 
     with tracer.log("Remove all comments"):
-        content = re.sub(r"<!--.+?-->", r"", content)
+        content = re.sub(r"<!--.*?-->", r"", content, flags=re.DOTALL)
 
     with tracer.log("Finding sections"):
         sections = [
