@@ -31,7 +31,6 @@ import tarfile
 import tempfile
 import types
 from collections.abc import Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
 
@@ -323,17 +322,17 @@ class PredictionWriter:
     `write()` checks its arguments, sets the image to 0 outside the cell, and stores the cell in a spool directory next
     to the files, with a unique random name (`prediction_images.tar.spool-1a2b3c4d`), so a spool left by an interrupted
     run is never reused. Its files are created exclusively ("xb"): writing a cell twice fails, even from two processes.
-    `close()` (runner side) checks that every cell is there, then packs the images in sorted order, gzip-compressed by a
-    few threads, and writes the two tables. `discard()` (runner side) deletes the spool, whatever happened before.
+    The images are compressed right away (about 2 ms per cell): the spool is never larger than the prediction.
+    `close()` (runner side) checks that every cell is there, then packs the images in sorted order and writes the two
+    tables. `discard()` (runner side) deletes the spool, whatever happened before.
     """
 
-    def __init__(self, directory: "str | Path", dataset: "CellDataset[Any]", threads: int = 4) -> None:
+    def __init__(self, directory: "str | Path", dataset: "CellDataset[Any]") -> None:
         self.directory = Path(directory)
         self.dataset = dataset
         self.expected: frozenset[str] = frozenset(dataset.cell_ids)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.spool = Path(tempfile.mkdtemp(prefix=PREDICTION_IMAGES_FILE_NAME + SPOOL_INFIX, dir=self.directory))
-        self.threads = threads
         self._pid = os.getpid()
 
     def write(self, cell_id: str, image: Any, embedding: Any, features: Any) -> None:
@@ -354,8 +353,8 @@ class PredictionWriter:
         vector = numpy.concatenate([_as_embedding(embedding).ravel(), _as_features(features)])
 
         try:
-            with open(self.spool / f"{cell_id}.tif", "xb") as file:
-                tifffile.imwrite(file, counts)  # uncompressed TIFF
+            with open(self.spool / f"{cell_id}{SUFFIX}", "xb") as file:
+                file.write(_to_tiff_gz(counts))
         except FileExistsError:
             raise ValueError(f"cell {cell_id!r} was already written") from None
 
@@ -367,9 +366,9 @@ class PredictionWriter:
             raise RuntimeError("close() must be called by the process that created the writer")
 
         names = os.listdir(self.spool)
-        images = {name.removesuffix(".tif") for name in names if name.endswith(".tif")}
+        images = {name.removesuffix(SUFFIX) for name in names if name.endswith(SUFFIX)}
         vectors = {name.removesuffix(".bin") for name in names if name.endswith(".bin")}
-        stray = set(names) - {f"{name}.tif" for name in images} - {f"{name}.bin" for name in vectors}
+        stray = set(names) - {f"{name}{SUFFIX}" for name in images} - {f"{name}.bin" for name in vectors}
         if unknown := ((images | vectors) - self.expected) | stray:
             raise ValueError(f"unexpected files in the spool, for example {sorted(unknown)[:3]}")
         if missing := self.expected - (images & vectors):
@@ -384,18 +383,16 @@ class PredictionWriter:
         features.insert(0, "cell_id", cell_ids)
         features.to_parquet(self.directory / PREDICTION_FEATURES_FILE_NAME, index=False)
 
-        paths = [self.spool / f"{cell_id}.tif" for cell_id in cell_ids]
-        with tarfile.open(self.directory / PREDICTION_IMAGES_FILE_NAME, "w") as tar, ThreadPoolExecutor(self.threads) as pool:
-            batch_size = 256
+        with tarfile.open(self.directory / PREDICTION_IMAGES_FILE_NAME, "w") as tar:
+            for cell_id in cell_ids:
+                path = self.spool / f"{cell_id}{SUFFIX}"
+                data = path.read_bytes()
 
-            for start in range(0, len(paths), batch_size):  # n at a time, to bound the memory
-                batch = paths[start:start + batch_size]
+                info = tarfile.TarInfo(path.name)
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+                path.unlink()
 
-                for path, data in zip(batch, pool.map(_compress_file, batch)):
-                    info = tarfile.TarInfo(path.stem + SUFFIX)
-                    info.size = len(data)
-                    tar.addfile(info, io.BytesIO(data))
-                    path.unlink()
 
         for cell_id in cell_ids:
             (self.spool / f"{cell_id}.bin").unlink()
@@ -406,8 +403,10 @@ class PredictionWriter:
         shutil.rmtree(self.spool, ignore_errors=True)
 
 
-def _compress_file(path: Path) -> bytes:
-    return gzip.compress(path.read_bytes(), compresslevel=6, mtime=0)
+def _to_tiff_gz(counts: npt.NDArray[numpy.uint16]) -> bytes:
+    buffer = io.BytesIO()
+    tifffile.imwrite(buffer, counts)  # uncompressed TIFF
+    return gzip.compress(buffer.getvalue(), compresslevel=6, mtime=0)
 
 
 def _to_numpy(value: Any) -> npt.NDArray[Any]:
