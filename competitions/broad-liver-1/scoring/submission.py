@@ -94,7 +94,7 @@ def check(
             elif len(matches) > 1:
                 raise ParticipantVisibleError(f"`{report_md_file_path}` must not contain multiple sections titled `{section}`.")
 
-    with tracer.log("Counting non blank lines"):
+    with tracer.log("Counting the sentences"):
         sentence_count = 0
         for line in content.splitlines():
 
@@ -109,10 +109,10 @@ def check(
 
         print(f"sentence_count", sentence_count)
 
-        minimum_line_count = 15
-        if sentence_count < minimum_line_count:
+        minimum_sentence_count = 15
+        if sentence_count < minimum_sentence_count:
             plural, be = "", "was"
             if sentence_count > 1:
                 plural, be = "s", "were"
 
-            raise ParticipantVisibleError(f"`{report_md_file_path}` must be longer than {minimum_line_count} lines, but only {sentence_count} non-blank line{plural} {be} found.")
+            raise ParticipantVisibleError(f"`{report_md_file_path}` must contain at least {minimum_sentence_count} sentences (five in each section), but only {sentence_count} sentence{plural} {be} found.")
