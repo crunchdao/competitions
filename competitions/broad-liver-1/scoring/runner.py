@@ -29,6 +29,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import types
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -465,6 +466,25 @@ def _as_features(features: Any) -> npt.NDArray[numpy.float64]:
         raise ValueError("features contain infinite values")
 
     return array
+
+
+def _make_picklable(*classes: type) -> None:
+    """Lets DataLoader workers send cells back, and other processes receive a dataset or a writer.
+
+    The Crunch CLI executes this file without registering it as a module, so pickle cannot find its classes. They get a
+    module of their own, with a new name each time: the CLI can load this file several times in one session, and the
+    objects of each load must stay valid. This is enough for processes that are forked (the default on Linux up to
+    Python 3.13), not for the new interpreters that Mac and Windows start.
+    """
+    module = types.ModuleType(f"_broad_liver_1_runner_{id(classes[0]):x}")
+    for cls in classes:
+        cls.__module__ = module.__name__
+        setattr(module, cls.__name__, cls)
+
+    sys.modules[module.__name__] = module
+
+
+_make_picklable(Cell, TrainingCell, CellDataset, PredictionWriter)
 
 
 def load_data(
