@@ -210,7 +210,7 @@ class CellDataset(_DatasetBase[CellType]):
         loaded in memory); a subset copies its rows of that channel only.
         """
         if self._embeddings is None:
-            self._embeddings = _Embeddings(self.directory / "embeddings", None if self.complete else self.rows)
+            self._embeddings = _Embeddings(self.directory / "embeddings", None if self.complete else self.rows, self.training)
 
         return self._embeddings
 
@@ -293,8 +293,9 @@ class CellDataset(_DatasetBase[CellType]):
 class _Embeddings(Mapping[str, "npt.NDArray[numpy.float32]"]):
     """Channel name -> embeddings, opened on first access."""
 
-    def __init__(self, directory: Path, rows: "npt.NDArray[numpy.intp] | None") -> None:
-        self._paths = {path.stem: path for path in sorted(directory.glob("*.npy"))}
+    def __init__(self, directory: Path, rows: "npt.NDArray[numpy.intp] | None", training: bool) -> None:
+        # in a local test, the cells to infer are training cells: `infer()` must not see the embeddings of their targets
+        self._paths = {path.stem: path for path in sorted(directory.glob("*.npy")) if training or path.stem in INPUTS}
         self._rows = rows
         self._opened: "dict[str, npt.NDArray[numpy.float32]]" = {}
 
