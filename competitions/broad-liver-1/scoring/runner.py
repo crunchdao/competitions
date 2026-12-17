@@ -679,7 +679,8 @@ def _check_prediction_directory(
     context: "RunnerContext",
     prediction_directory_path: str,
 ) -> None:
-    file_names = set(os.listdir(prediction_directory_path))
+    # the method description of a prediction submission can already be there
+    file_names = {name for name in os.listdir(prediction_directory_path) if name.casefold() != "method description.md"}
 
     missing = [name for name in PREDICTION_FILE_NAMES if name not in file_names]
     for name in missing:
