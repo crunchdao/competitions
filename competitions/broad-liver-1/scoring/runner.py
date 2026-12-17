@@ -385,16 +385,21 @@ class PredictionWriter:
         features.insert(0, "cell_id", cell_ids)
         features.to_parquet(self.directory / PREDICTION_FEATURES_FILE_NAME, index=False)
 
+        empty = _to_tiff_gz(numpy.zeros(CROP_SHAPE, numpy.uint16))
+        empty_count = 0
         with tarfile.open(self.directory / PREDICTION_IMAGES_FILE_NAME, "w") as tar:
             for cell_id in cell_ids:
                 path = self.spool / f"{cell_id}{SUFFIX}"
                 data = path.read_bytes()
+                empty_count += data == empty
 
                 info = tarfile.TarInfo(path.name)
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
                 path.unlink()
 
+        if empty_count and empty_count == len(cell_ids):  # allowed: one can aim at the embedding leaderboard only
+            print("warning: every image is 0: were decimal numbers converted to uint16 without multiplying them by 65535?", file=sys.stderr)
 
         for cell_id in cell_ids:
             (self.spool / f"{cell_id}.bin").unlink()
