@@ -1,0 +1,14 @@
+{
+    "title": "Mean Baseline",
+    "description": "Predicts every cell as the average training cell of its condition. No GPU needed: the quickest way to a first submission.",
+    "authors": [
+        {
+            "name": "CrunchDAO",
+            "link": "https://github.com/crunchdao"
+        }
+    ],
+    "language": "PYTHON",
+    "usage": "SUBMISSION",
+    "notebook": true,
+    "entrypoint": "mean-baseline.ipynb"
+}
