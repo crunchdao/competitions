@@ -30,6 +30,7 @@ import sys
 import tarfile
 import tempfile
 import types
+import warnings
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
@@ -323,8 +324,9 @@ class PredictionWriter:
     to the files, with a unique random name (`prediction_images.tar.spool-1a2b3c4d`), so a spool left by an interrupted
     run is never reused. Its files are created exclusively ("xb"): writing a cell twice fails, even from two processes.
     The images are compressed right away (about 2 ms per cell): the spool is never larger than the prediction.
-    `close()` (runner side) checks that every cell is there, then packs the images in sorted order and writes the two
-    tables. `discard()` (runner side) deletes the spool, whatever happened before.
+    `close()` (runner side) reports the cells that were not written, then packs the others in sorted order and writes the
+    two tables: the submission check refuses the files until every cell is there, but nothing written is lost.
+    `discard()` (runner side) deletes the spool, whatever happened before.
     """
 
     def __init__(self, directory: "str | Path", dataset: "CellDataset[Any]") -> None:
@@ -345,7 +347,7 @@ class PredictionWriter:
         - `features`: the 23 handcrafted features, [23] in `FEATURE_NAMES` order (or a mapping name -> value). NaN
           is allowed (a feature that cannot be measured), infinities are not.
 
-        An image that is clearly in the wrong unit is refused: see `_as_counts`.
+        An image that is clearly in the wrong unit is refused, one that only looks like it gives a warning: see `_as_counts`.
         """
         if cell_id not in self.expected:
             raise KeyError(f"cell {cell_id!r} is not one of the cells to infer")
@@ -373,11 +375,24 @@ class PredictionWriter:
         stray = set(names) - {f"{name}{SUFFIX}" for name in images} - {f"{name}.bin" for name in vectors}
         if unknown := ((images | vectors) - self.expected) | stray:
             raise ValueError(f"unexpected files in the spool, for example {sorted(unknown)[:3]}")
-        if missing := self.expected - (images & vectors):
-            raise ValueError(f"{len(missing)} cells were not written, for example {sorted(missing)[:3]}")
 
-        cell_ids = sorted(self.expected)
-        table = numpy.stack([numpy.fromfile(self.spool / f"{cell_id}.bin", dtype="<f8") for cell_id in cell_ids])
+        written = images & vectors
+        cell_ids = sorted(written)
+        if missing := self.expected - written:
+            print(
+                f"warning: {len(missing)} of {len(self.expected)} cells were not written, for example {sorted(missing)[:3]}: "
+                "the files are written without them, and the submission check will refuse them",
+                file=sys.stderr,
+            )
+
+        # cells with only one of their two files are not packed: the other file is deleted with the spool
+        for name in os.listdir(self.spool):
+            if name.removesuffix(SUFFIX).removesuffix(".bin") not in written:
+                (self.spool / name).unlink()
+
+        table = numpy.zeros((len(cell_ids), len(EMBEDDING_COLUMNS) + len(FEATURE_NAMES)))
+        for row, cell_id in enumerate(cell_ids):
+            table[row] = numpy.fromfile(self.spool / f"{cell_id}.bin", dtype="<f8")
         embedding = pandas.DataFrame(table[:, :len(EMBEDDING_COLUMNS)].astype(numpy.float32), columns=list(EMBEDDING_COLUMNS))
         embedding.insert(0, "cell_id", cell_ids)
         embedding.to_parquet(self.directory / PREDICTION_EMBEDDING_FILE_NAME, index=False)
@@ -430,7 +445,9 @@ def _to_numpy(value: Any) -> npt.NDArray[Any]:
 
 def _as_counts(crop: Any, cell_mask: npt.NDArray[numpy.bool_]) -> npt.NDArray[numpy.uint16]:
     """The counts inside the cell, 0 outside. An image in the wrong unit would be scored without any other sign than a bad
-    score, so it is refused. Only the pixels of the cell are checked, and a few of them can be far out of [0, 1]: they are clipped."""
+    score, so it is refused. One that only looks like it (a dark cell can) gives a warning, with a fixed message so that it
+    is shown once: stopping a long run on one cell would cost more than it saves. Only the pixels of the cell are checked,
+    and a few of them can be far out of [0, 1]: they are clipped."""
     array = _to_numpy(crop)
 
     if array.shape != CROP_SHAPE:
@@ -439,7 +456,11 @@ def _as_counts(crop: Any, cell_mask: npt.NDArray[numpy.bool_]) -> npt.NDArray[nu
     if array.dtype == numpy.uint16:
         values = array[:, cell_mask]
         if values.size and values.max() == 1:
-            raise ValueError("images with only 0 and 1: raw counts go up to 65535. Multiply by 65535 before converting to uint16")
+            warnings.warn(
+                "an image has only 0 and 1: raw counts go up to 65535. "
+                "Were decimal numbers converted to uint16 without multiplying them by 65535? It is written as it is",
+                stacklevel=3,
+            )
 
         return array * cell_mask
 
@@ -458,9 +479,10 @@ def _as_counts(crop: Any, cell_mask: npt.NDArray[numpy.bool_]) -> npt.NDArray[nu
                 "If these are raw counts, divide them by 65535, or round them and convert them to uint16"
             )
         if 0 < max(-low, high) < 0.5 / 65535:
-            raise ValueError(
-                f"image with values up to {high:.3g}, which all round to 0: decimal numbers must be in counts / 65535. "
-                "Were they divided by 65535 twice?"
+            warnings.warn(
+                "an image has values that all round to 0: decimal numbers must be in counts / 65535. "
+                "Were they divided by 65535 twice? It is written as it is",
+                stacklevel=3,
             )
 
     return numpy.round(numpy.clip(numpy.where(cell_mask, array, 0), 0, 1) * 65535).astype(numpy.uint16)
