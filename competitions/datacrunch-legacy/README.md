@@ -1,16 +1,16 @@
 ![Banner](./assets/banner.webp)
 
-# About CrunchDAO
+# About Crunch
 
-CrunchDAO serves as a secure intermediary, enabling data-scientists to keep control of their models while powering financial institutions.
+Crunch serves as a secure intermediary, enabling data-scientists to keep control of their models while powering financial institutions.
 
 Participants are rewarded with $CRUNCH tokens according to the correlation of their predictions with the markets.
 
 Join the adventure here: [Join](https://account.crunchdao.com/auth/register)
 
-## CrunchDAO-notebooks
+## Crunch-notebooks
 
-This repository contains jupyter notebooks provided by CrunchDAO members.
+This repository contains jupyter notebooks provided by Crunch members.
 
 ## Installation (Google Colab)
 
