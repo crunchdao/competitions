@@ -557,10 +557,12 @@ def run(
     if context.force_first_train:
         context.execute(
             command="train",
+            install_data_fuse="dangerously-keep-data-readable",
         )
 
     context.execute(
         command="infer",
+        install_data_fuse="dangerously-keep-data-readable",
     )
 
     _check_prediction_directory(
