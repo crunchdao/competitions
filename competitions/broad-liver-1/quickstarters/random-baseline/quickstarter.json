@@ -1,6 +1,6 @@
 {
-    "title": "Mean Baseline",
-    "description": "Predicts every cell as the average training cell of its condition.",
+    "title": "Random Baseline",
+    "description": "Predicts every cell as a training cell drawn at random.",
     "authors": [
         {
             "name": "Crunch",
@@ -10,5 +10,5 @@
     "language": "PYTHON",
     "usage": "SUBMISSION",
     "notebook": true,
-    "entrypoint": "mean-baseline.ipynb"
+    "entrypoint": "random-baseline.ipynb"
 }
