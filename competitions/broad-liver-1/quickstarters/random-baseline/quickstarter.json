@@ -1,6 +1,6 @@
 {
     "title": "Random Baseline",
-    "description": "Predicts every cell as a training cell drawn at random.",
+    "description": "Predicts every cell as a training cell of the same condition, drawn at random.",
     "authors": [
         {
             "name": "Crunch",
