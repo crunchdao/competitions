@@ -10,5 +10,6 @@
     "language": "PYTHON",
     "usage": "SUBMISSION",
     "notebook": true,
-    "entrypoint": "unet-baseline.ipynb"
+    "entrypoint": "unet-baseline.ipynb",
+    "kaggleUrl": "https://www.kaggle.com/code/crunchdao/broad-liver-1-unet-baseline"
 }
