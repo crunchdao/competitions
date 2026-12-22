@@ -10,5 +10,6 @@
     "language": "PYTHON",
     "usage": "SUBMISSION",
     "notebook": true,
-    "entrypoint": "random-baseline.ipynb"
+    "entrypoint": "random-baseline.ipynb",
+    "kaggleUrl": "https://www.kaggle.com/code/crunchdao/broad-liver-1-random-baseline"
 }
