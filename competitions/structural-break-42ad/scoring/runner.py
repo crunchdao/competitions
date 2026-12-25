@@ -1,5 +1,6 @@
 import inspect
 import os
+import sys
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -90,7 +91,7 @@ def execute(
         if context.is_local:
             total = len(y_train)
             x_train, y_train, _ = _split_local_test(x_train, y_train, local_test_percent)
-            print(f"local test: {total - len(y_train)} training series ({local_test_percent:.0%}) are kept aside")
+            _log_local_test(f"training on {len(y_train)} series, {total - len(y_train)} ({local_test_percent:.0%}) are kept aside")
 
         context.trip_data_fuse()
 
@@ -113,7 +114,7 @@ def execute(
             x_train, y_train = load_data(data_directory_path)
             split = _split_local_test(x_train, y_train, local_test_percent)
             x_test = split.x_test
-            print(f"local test: {len(y_train) - len(split.y_train)} training series ({local_test_percent:.0%}) are predicted")
+            _log_local_test(f"predicting the {len(y_train) - len(split.y_train)} series kept aside")
 
             del x_train, y_train, split
         else:
@@ -148,11 +149,15 @@ def execute(
     }
 
 
+def _log_local_test(message: str) -> None:
+    print(f"local test: {message}", file=sys.stderr)
+
+
 def _get_local_test_percent(module: "UserModule") -> float:
     value: object = module.get_value(LOCAL_TEST_PERCENT_NAME, default=None)
 
     if value is None:
-        print(f"local test: `{LOCAL_TEST_PERCENT_NAME}` is not set, using {DEFAULT_LOCAL_TEST_PERCENT:g}")
+        _log_local_test(f"`{LOCAL_TEST_PERCENT_NAME}` is not set, using {DEFAULT_LOCAL_TEST_PERCENT:g}")
         return DEFAULT_LOCAL_TEST_PERCENT
 
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 1:
