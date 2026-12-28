@@ -306,12 +306,12 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
             while len(pending) > SCORING_WORKERS:
                 parts.extend(pending.popleft().result())
 
+        # the images of the cells not scored in this phase (the test cells of a prediction file, during the submission
+        # phase) are not decompressed: the check, which runs before, has already read them whole
+        images_path = os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME)
         chunk_ids: list[str] = []
         chunk_images: list[UInt16Array] = []
-        for cell_id, image in read_images(os.path.join(prediction_directory_path, PREDICTION_IMAGES_FILE_NAME), cell_sets):
-            if cell_id not in truth_row:
-                continue  # checked, not scored
-
+        for cell_id, image in read_images(images_path, cell_sets, wanted=frozenset(truth_row)):
             chunk_ids.append(cell_id)
             chunk_images.append(image)
             if len(chunk_ids) == CHUNK_SIZE:
@@ -528,10 +528,11 @@ def _read_table(path: str, label: str, cell_sets: CellSets, columns: Sequence[st
     return table
 
 
-def read_images(path: str, cell_sets: CellSets) -> Iterator[tuple[str, UInt16Array]]:
+def read_images(path: str, cell_sets: CellSets, wanted: "frozenset[str] | None" = None) -> Iterator[tuple[str, UInt16Array]]:
     """Reads `prediction_images.tar` without trusting it: every size is checked before decompressing or decoding.
 
-    Yields (cell_id, [2, 256, 256] counts), then fails if the cells are not exactly one of the `cell_sets`.
+    Yields (cell_id, [2, 256, 256] counts), then fails if the cells are not exactly one of the `cell_sets`. With
+    `wanted`, only those cells are decompressed and yielded; the header of every member is still checked.
 
     The members are read and their headers checked here, in order; DECODE_WORKERS threads decompress and decode them.
     The images are yielded in the order of the archive, and an error is raised only after the images before it, so the
@@ -552,12 +553,15 @@ def read_images(path: str, cell_sets: CellSets) -> Iterator[tuple[str, UInt16Arr
                     member = next(members, None)
                     if member is None:
                         break
-                    cell_id, data = _read_member(tar, member, cell_sets, seen)
+                    cell_id, data = _read_member(tar, member, cell_sets, seen, wanted)
                 except Exception as error:  # raised in its turn, after the images before it
                     failed: Future[tuple[str, UInt16Array]] = Future()
                     failed.set_exception(error)
                     pending.append(failed)
                     break
+
+                if data is None:
+                    continue  # not wanted: its header is checked, its content is not read
 
                 pending.append(pool.submit(_decode_member, cell_id, data))
                 while len(pending) > DECODE_WINDOW:
@@ -572,8 +576,15 @@ def read_images(path: str, cell_sets: CellSets) -> Iterator[tuple[str, UInt16Arr
     cell_sets.ensure("images", seen)
 
 
-def _read_member(tar: tarfile.TarFile, member: tarfile.TarInfo, cell_sets: CellSets, seen: set[str]) -> tuple[str, bytes]:
-    """(cell_id, compressed bytes) of a member, after checking its name and its size in the TAR header."""
+def _read_member(
+    tar: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    cell_sets: CellSets,
+    seen: set[str],
+    wanted: "frozenset[str] | None",
+) -> tuple[str, "bytes | None"]:
+    """(cell_id, compressed bytes) of a member, after checking its name and its size in the TAR header; the bytes are
+    None, and not read, for a cell that is not `wanted`."""
     name = member.name
     if not member.isreg():
         raise ParticipantVisibleError(f"{name!r}: not a regular file")
@@ -588,6 +599,8 @@ def _read_member(tar: tarfile.TarFile, member: tarfile.TarInfo, cell_sets: CellS
     # 1. the compressed size, from the TAR header, before reading the file
     if member.size > MAX_MEMBER_BYTES:
         raise ParticipantVisibleError(f"{name!r}: {member.size} bytes, more than {MAX_MEMBER_BYTES}")
+    if wanted is not None and cell_id not in wanted:
+        return cell_id, None
     file = tar.extractfile(member)
     if file is None:
         raise ParticipantVisibleError(f"{name!r}: cannot be read")
