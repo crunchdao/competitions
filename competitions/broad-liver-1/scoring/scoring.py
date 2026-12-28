@@ -36,9 +36,10 @@ cells to infer in infer/cells.csv, and every held-out cell in truth/cells.csv wh
   truth/reference.json       the training references: pixel medians and means, DINOv2 centers, feature standardizer
 
 Scoring streams: the images are read from the TAR one by one and scored CHUNK_SIZE cells at a time against the truth
-arrays, opened as memory maps, so the memory does not grow with the number of cells. The pixel scores of the chunks are
-computed by SCORING_WORKERS threads (NumPy releases the GIL); the results do not depend on their number. Only the two
-tables (submitted and real embeddings and features) are read whole.
+arrays, opened as memory maps, so the memory does not grow with the number of cells. The images are decompressed and
+decoded by DECODE_WORKERS threads, and the pixel scores of the chunks computed by SCORING_WORKERS threads (zlib and NumPy
+release the GIL); the results, and the first error reported, do not depend on their number. Only the two tables
+(submitted and real embeddings and features) are read whole, and their scores are computed once, before the images.
 """
 
 import collections
@@ -108,10 +109,13 @@ PIXEL_SCORE_FLOOR = -1.0  # a part score worse than its trivial reference goes b
 EMBEDDING_WEIGHTS: dict[str, float] = {"dino_centred": 0.5, "feature_cosine": 0.5}
 
 SUFFIX = ".tif.gz"
-IMAGE_BYTES = len(TARGETS) * CROP_SIZE * CROP_SIZE * 2
+PAGE_BYTES = CROP_SIZE * CROP_SIZE * 2
+IMAGE_BYTES = len(TARGETS) * PAGE_BYTES
 MAX_TIFF_BYTES = IMAGE_BYTES + 4096  # the pixels and a few headers
 MAX_MEMBER_BYTES = 288 * 1024  # gzip of incompressible pixels is a little larger than the pixels
 SCORING_WORKERS = max(1, min(4, os.cpu_count() or 1))  # threads computing the pixel scores
+DECODE_WORKERS = max(1, min(8, os.cpu_count() or 1))  # threads decompressing and decoding the images
+DECODE_WINDOW = 8 * DECODE_WORKERS  # images read ahead of the one yielded: at most ~0.5 MB each
 CHUNK_SIZE = 125  # cells per chunk: the float64 temporaries take about 5 MB per cell, so 4 chunks in flight take ~2.5 GB
 
 # TIFF tags read by _decode_tiff
@@ -263,12 +267,14 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
         embedding = _read_embeddings(os.path.join(prediction_directory_path, PREDICTION_EMBEDDING_FILE_NAME), cell_sets)
         features = _read_features(os.path.join(prediction_directory_path, PREDICTION_FEATURES_FILE_NAME), cell_sets)
 
-    standardizer = _Standardizer(reference["standardizer"])
+    with tracer.log("Score the embeddings and the features"):
+        embedding_scores = _embedding_scores(truth_row, embedding, features, true_embedding, true_features, reference)
+
     parts: list[pandas.DataFrame] = []
 
     def score_pixels(cell_ids: list[str], images: UInt16Array) -> list[pandas.DataFrame]:
-        """The pixel scores of a chunk, one table per channel. Runs in a worker thread: NumPy only (it releases the GIL
-        in the array operations), on the shared read-only memory maps; no pandas lookup in the shared tables."""
+        """The scores of a chunk, one table per channel. Runs in a worker thread: NumPy (it releases the GIL in the
+        array operations) on the shared read-only memory maps and score arrays; no pandas lookup in the shared tables."""
         rows = numpy.array([truth_row[cell_id] for cell_id in cell_ids])
         order = numpy.argsort(rows)  # a memory map reads faster in row order
         cell_ids, images, rows = [cell_ids[i] for i in order], images[order], rows[order]
@@ -281,45 +287,24 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
             table.insert(0, "channel", name)
             table.insert(0, "cell_id", cell_ids)
             table["pixel_score"] = _weighted(table, PIXEL_WEIGHTS)
+
+            dino_centred, feature_cosine = embedding_scores[name]
+            table["dino_centred"] = dino_centred[rows]
+            table["feature_cosine"] = feature_cosine[rows]
+            table["embedding_score"] = _weighted(table, EMBEDDING_WEIGHTS)
             tables.append(table)
         return tables
 
-    def add_embedding_scores(table: pandas.DataFrame) -> pandas.DataFrame:
-        """The embedding scores of a chunk's table of one channel, in the main thread (pandas lookups)."""
-        name = str(table["channel"].iloc[0])
-        cell_ids = table["cell_id"].tolist()
-
-        columns = [f"{name}_{index}" for index in range(EMBEDDING_SIZE)]
-        table["dino_centred"] = cosine_per_cell(
-            embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
-            true_embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
-            numpy.asarray(reference["dino_center"][name], numpy.float64),
-        )
-
-        names = FEATURES[name]
-        true_standardized = standardizer(true_features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names)
-        feature_cosine = cosine_per_cell(
-            standardizer(features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names),
-            true_standardized,
-        )
-        # a cell whose real features of this channel are all missing has an all-zero standardized vector: its cosine
-        # would be 0 whatever the prediction, so it is left out of the feature score (NaN, skipped by the means); its
-        # other scores count as usual
-        feature_cosine[~(true_standardized != 0).any(axis=1)] = numpy.nan
-        table["feature_cosine"] = feature_cosine
-        table["embedding_score"] = _weighted(table, EMBEDDING_WEIGHTS)
-        return table
-
-    # the images are read and decoded here, and each chunk's pixel scores are computed by one of SCORING_WORKERS
-    # threads; at most SCORING_WORKERS chunks are in flight (plus the one being read), and their results are collected
-    # in the order of the chunks, so the table is the same as with one thread
+    # the images are read here (and decoded by read_images' threads), and each chunk is scored by one of
+    # SCORING_WORKERS threads; at most SCORING_WORKERS chunks are in flight (plus the one being read), and their results
+    # are collected in the order of the chunks, so the table is the same as with one thread
     with tracer.log("Score the images, while reading them"), ThreadPoolExecutor(SCORING_WORKERS) as pool:
         pending: collections.deque[Future[list[pandas.DataFrame]]] = collections.deque()
 
         def submit(cell_ids: list[str], images: list[UInt16Array]) -> None:
             pending.append(pool.submit(score_pixels, cell_ids, numpy.stack(images)))
             while len(pending) > SCORING_WORKERS:
-                parts.extend(add_embedding_scores(table) for table in pending.popleft().result())
+                parts.extend(pending.popleft().result())
 
         chunk_ids: list[str] = []
         chunk_images: list[UInt16Array] = []
@@ -337,7 +322,7 @@ def score_per_cell(prediction_directory_path: str, truth_directory_path: str) ->
             submit(chunk_ids, chunk_images)
 
         while pending:
-            parts.extend(add_embedding_scores(table) for table in pending.popleft().result())
+            parts.extend(pending.popleft().result())
 
     if sum(len(part) for part in parts) != len(truth_row) * len(TARGETS):
         raise ValueError("not every scored cell was scored")
@@ -413,6 +398,44 @@ def cosine_per_cell(pred: FloatArray, true: FloatArray, center: "FloatArray | No
 
     den = numpy.linalg.norm(pred, axis=1) * numpy.linalg.norm(true, axis=1)
     return (pred * true).sum(1) / numpy.maximum(den, 1e-12)
+
+
+def _embedding_scores(
+    truth_row: Mapping[str, int],
+    embedding: pandas.DataFrame,
+    features: pandas.DataFrame,
+    true_embedding: pandas.DataFrame,
+    true_features: pandas.DataFrame,
+    reference: Reference,
+) -> dict[str, tuple[FloatArray, FloatArray]]:
+    """Channel -> (dino_centred, feature_cosine) of every scored cell, [N] each, indexed by the cell's truth row."""
+    cell_ids = list(truth_row)
+    rows = numpy.fromiter(truth_row.values(), numpy.int64, len(truth_row))
+    standardizer = _Standardizer(reference["standardizer"])
+
+    scores: dict[str, tuple[FloatArray, FloatArray]] = {}
+    for name in TARGETS:
+        columns = [f"{name}_{index}" for index in range(EMBEDDING_SIZE)]
+        dino_centred = numpy.full(len(rows), numpy.nan)
+        dino_centred[rows] = cosine_per_cell(
+            embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
+            true_embedding.loc[cell_ids, columns].to_numpy(numpy.float64),
+            numpy.asarray(reference["dino_center"][name], numpy.float64),
+        )
+
+        names = FEATURES[name]
+        true_standardized = standardizer(true_features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names)
+        cosine = cosine_per_cell(standardizer(features.loc[cell_ids, list(names)].to_numpy(numpy.float64), names), true_standardized)
+        # a cell whose real features of this channel are all missing has an all-zero standardized vector: its cosine
+        # would be 0 whatever the prediction, so it is left out of the feature score (NaN, skipped by the means); its
+        # other scores count as usual
+        cosine[~(true_standardized != 0).any(axis=1)] = numpy.nan
+        feature_cosine = numpy.full(len(rows), numpy.nan)
+        feature_cosine[rows] = cosine
+
+        scores[name] = (dino_centred, feature_cosine)
+
+    return scores
 
 
 class _Standardizer:
@@ -508,7 +531,11 @@ def _read_table(path: str, label: str, cell_sets: CellSets, columns: Sequence[st
 def read_images(path: str, cell_sets: CellSets) -> Iterator[tuple[str, UInt16Array]]:
     """Reads `prediction_images.tar` without trusting it: every size is checked before decompressing or decoding.
 
-    Yields (cell_id, [2, 256, 256] counts), then fails if the cells are not exactly one of the `cell_sets`."""
+    Yields (cell_id, [2, 256, 256] counts), then fails if the cells are not exactly one of the `cell_sets`.
+
+    The members are read and their headers checked here, in order; DECODE_WORKERS threads decompress and decode them.
+    The images are yielded in the order of the archive, and an error is raised only after the images before it, so the
+    first invalid file reported is the same as when decoding one by one."""
     seen: set[str] = set()
 
     try:
@@ -516,45 +543,78 @@ def read_images(path: str, cell_sets: CellSets) -> Iterator[tuple[str, UInt16Arr
     except tarfile.TarError:
         raise ParticipantVisibleError(f"{PREDICTION_IMAGES_FILE_NAME}: not an uncompressed TAR archive") from None
 
-    with tar:
-        for member in tar:
-            name = member.name
-            if not member.isreg():
-                raise ParticipantVisibleError(f"{name!r}: not a regular file")
-            if "/" in name or not name.endswith(SUFFIX) or name[:-len(SUFFIX)] not in cell_sets.allowed:
-                raise ParticipantVisibleError(f"{name!r}: not named after a cell to infer")
+    with tar, ThreadPoolExecutor(DECODE_WORKERS) as pool:
+        pending: collections.deque[Future[tuple[str, UInt16Array]]] = collections.deque()
+        members = iter(tar)
+        try:
+            while True:
+                try:
+                    member = next(members, None)
+                    if member is None:
+                        break
+                    cell_id, data = _read_member(tar, member, cell_sets, seen)
+                except Exception as error:  # raised in its turn, after the images before it
+                    failed: Future[tuple[str, UInt16Array]] = Future()
+                    failed.set_exception(error)
+                    pending.append(failed)
+                    break
 
-            cell_id = name[:-len(SUFFIX)]
-            if cell_id in seen:
-                raise ParticipantVisibleError(f"{name!r}: present twice")
-            seen.add(cell_id)
+                pending.append(pool.submit(_decode_member, cell_id, data))
+                while len(pending) > DECODE_WINDOW:
+                    yield pending.popleft().result()
 
-            # 1. the compressed size, from the TAR header, before reading the file
-            if member.size > MAX_MEMBER_BYTES:
-                raise ParticipantVisibleError(f"{name!r}: {member.size} bytes, more than {MAX_MEMBER_BYTES}")
-            file = tar.extractfile(member)
-            if file is None:
-                raise ParticipantVisibleError(f"{name!r}: cannot be read")
-            data = file.read()
-
-            # 2. decompress with a hard cap; a single gzip stream only
-            decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
-            try:
-                raw = decompressor.decompress(data, MAX_TIFF_BYTES + 1)
-            except zlib.error:
-                raise ParticipantVisibleError(f"{name!r}: not a gzip file") from None
-            if len(raw) > MAX_TIFF_BYTES or not decompressor.eof or decompressor.unconsumed_tail or decompressor.unused_data:
-                raise ParticipantVisibleError(f"{name!r}: not a single gzip stream of at most {MAX_TIFF_BYTES} bytes")
-
-            # 3. the TIFF: two uncompressed uint16 pages of 256 x 256
-            try:
-                image = _decode_tiff(raw)
-            except (ValueError, struct.error) as error:
-                raise ParticipantVisibleError(f"{name!r}: {error}") from None
-
-            yield cell_id, image
+            while pending:
+                yield pending.popleft().result()
+        finally:
+            for future in pending:
+                future.cancel()
 
     cell_sets.ensure("images", seen)
+
+
+def _read_member(tar: tarfile.TarFile, member: tarfile.TarInfo, cell_sets: CellSets, seen: set[str]) -> tuple[str, bytes]:
+    """(cell_id, compressed bytes) of a member, after checking its name and its size in the TAR header."""
+    name = member.name
+    if not member.isreg():
+        raise ParticipantVisibleError(f"{name!r}: not a regular file")
+    if "/" in name or not name.endswith(SUFFIX) or name[:-len(SUFFIX)] not in cell_sets.allowed:
+        raise ParticipantVisibleError(f"{name!r}: not named after a cell to infer")
+
+    cell_id = name[:-len(SUFFIX)]
+    if cell_id in seen:
+        raise ParticipantVisibleError(f"{name!r}: present twice")
+    seen.add(cell_id)
+
+    # 1. the compressed size, from the TAR header, before reading the file
+    if member.size > MAX_MEMBER_BYTES:
+        raise ParticipantVisibleError(f"{name!r}: {member.size} bytes, more than {MAX_MEMBER_BYTES}")
+    file = tar.extractfile(member)
+    if file is None:
+        raise ParticipantVisibleError(f"{name!r}: cannot be read")
+
+    return cell_id, file.read()
+
+
+def _decode_member(cell_id: str, data: bytes) -> tuple[str, UInt16Array]:
+    """(cell_id, [2, 256, 256] counts) of a member's compressed bytes. Runs in a worker thread."""
+    name = cell_id + SUFFIX
+
+    # 2. decompress with a hard cap; a single gzip stream only
+    decompressor = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+    try:
+        raw = decompressor.decompress(data, MAX_TIFF_BYTES + 1)
+    except zlib.error:
+        raise ParticipantVisibleError(f"{name!r}: not a gzip file") from None
+    if len(raw) > MAX_TIFF_BYTES or not decompressor.eof or decompressor.unconsumed_tail or decompressor.unused_data:
+        raise ParticipantVisibleError(f"{name!r}: not a single gzip stream of at most {MAX_TIFF_BYTES} bytes")
+
+    # 3. the TIFF: two uncompressed uint16 pages of 256 x 256
+    try:
+        image = _decode_tiff(raw)
+    except (ValueError, struct.error) as error:
+        raise ParticipantVisibleError(f"{name!r}: {error}") from None
+
+    return cell_id, image
 
 
 def _decode_tiff(raw: bytes) -> UInt16Array:
@@ -563,10 +623,13 @@ def _decode_tiff(raw: bytes) -> UInt16Array:
     if raw[:4] != b"II*\x00":
         raise ValueError("not a little-endian TIFF")
 
-    pages: list[UInt16Array] = []
+    # each page is copied once, straight into the result: this runs while holding the GIL
+    image = numpy.empty((len(TARGETS), CROP_SIZE, CROP_SIZE), "<u2")
+    view = memoryview(raw)
+    page = 0
     offset: int = struct.unpack_from("<I", raw, 4)[0]
     while offset:
-        if len(pages) == len(TARGETS):
+        if page == len(TARGETS):
             raise ValueError(f"more than {len(TARGETS)} pages")
 
         count: int = struct.unpack_from("<H", raw, offset)[0]
@@ -594,16 +657,22 @@ def _decode_tiff(raw: bytes) -> UInt16Array:
         if len(strips) != len(sizes):
             raise ValueError("invalid strips")
 
-        data = b"".join(raw[start:start + size] for start, size in zip(strips, sizes))
-        if len(data) != CROP_SIZE * CROP_SIZE * 2:
+        out = image[page].reshape(-1).view(numpy.uint8)
+        position = 0
+        for start, size in zip(strips, sizes):
+            length = max(0, min(start + size, len(raw)) - start)  # as a slice of raw: a strip past the end is cut short
+            if position + length > PAGE_BYTES:
+                raise ValueError("invalid strips")
+            out[position:position + length] = numpy.frombuffer(view[start:start + length], numpy.uint8)
+            position += length
+        if position != PAGE_BYTES:
             raise ValueError("invalid strips")
+        page += 1
 
-        pages.append(numpy.frombuffer(data, "<u2").reshape(CROP_SIZE, CROP_SIZE))
+    if page != len(TARGETS):
+        raise ValueError(f"expected {len(TARGETS)} pages, found {page}")
 
-    if len(pages) != len(TARGETS):
-        raise ValueError(f"expected {len(TARGETS)} pages, found {len(pages)}")
-
-    return numpy.stack(pages).astype(numpy.uint16)
+    return image.astype(numpy.uint16, copy=False)
 
 
 def _tiff_scalar(tags: Mapping[int, TiffTag], tag: int, default: "int | None" = None) -> int:
