@@ -10,6 +10,11 @@ from typing import TYPE_CHECKING, List
 import pandas
 from crunch.utils import smart_call
 
+try:
+    from crunch.runner.unstructured import NotEnoughTimeError
+except ImportError:  # older crunch-cli
+    NotEnoughTimeError = None  # type: ignore
+
 if TYPE_CHECKING:
     from crunch.runner.unstructured import RunnerContext, RunnerExecutorContext, UserModule
 
@@ -100,8 +105,13 @@ def run(
         context.log(f"[debug] estimated required time: ~{required_time_str} (train average: {train_average}, infer average: {infer_average}), remaining time: ~{remaining_time_str}")
 
         if required_time > remaining_time:
-            context.log(f"stopping early at moon={moon_info.key} because the estimated required time (~{required_time_str}, at ~{train_average}/train, and ~{infer_average}/infer, +{int((extra_percent - 1) * 100)}%) is greater than the remaining time before timeout (~{remaining_time_str})", error=True)
-            exit(1)
+            message = f"at moon={moon_info.key}, the estimated required time (~{required_time_str}, at ~{train_average}/train, and ~{infer_average}/infer, +{int((extra_percent - 1) * 100)}%) is greater than the remaining time before timeout (~{remaining_time_str})"
+
+            if NotEnoughTimeError is None:
+                context.log(f"stopping early {message}", error=True)
+                exit(1)
+
+            raise NotEnoughTimeError(message)
 
     for moon_info in moon_infos:
         forced_train = " forced=True" if moon_info.forced_train else ""
